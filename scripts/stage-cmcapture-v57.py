@@ -438,21 +438,16 @@ def fetch_tele_sources(cache: Path) -> dict[str, Path]:
 
 
 def use_ev_bracket(data: dict) -> int:
-    """Describe rear sensor formats without a short exposure beside every frame. CMCapture then asks for the
-    underexposed frame of an HDR photo as a frame of its own (MainExposureBias -2, 0x1b0a3fd68). The formats have to
-    match those of the driver, which reports them this way with the boot argument h16-bracket=1. Apple turns the short
+    """Describe the Photo format of the rear cameras without a short exposure beside every frame. CMCapture then asks
+    for the underexposed frame of an HDR photo as a frame of its own (MainExposureBias -2, 0x1b0a3fd68). The format has
+    to match that of the driver, which reports it this way with the boot argument h16-bracket=1. Apple turns the short
     exposure off with the same value in Video-FES-120 of the Back Ultra Wide Camera."""
     count = 0
-    nodes: list = [data['AVCaptureDevices']]
-    while nodes:
-        node = nodes.pop()
-        if isinstance(node, dict):
-            if node.get('SIFREnabled') is True:
-                node['SIFREnabled'] = False
-                count += 1
-            nodes.extend(node.values())
-        elif isinstance(node, list):
-            nodes.extend(node)
+    for device in data['AVCaptureDevices']:
+        photo = device.get('MultiStream', {}).get('FigCaptureStreamFormats', {}).get('Photo', {})
+        if photo.get('SIFREnabled') is True:
+            photo['SIFREnabled'] = False
+            count += 1
     return count
 
 
@@ -783,7 +778,7 @@ def main() -> None:
     parser.add_argument('--camera-calibration', type=Path,
                         help='Directory with com.xiaomi.dcal.wu.bin and com.xiaomi.dcal.wt3.bin of the phone')
     parser.add_argument('--ev-bracket', action='store_true',
-                        help='Rear sensor formats without a short exposure, for the boot argument h16-bracket=1')
+                        help='Rear Photo format without a short exposure, for the boot argument h16-bracket=1')
     parser.add_argument('--no-plutil', action='store_true', help='Serialize via Python plistlib binary')
     parser.add_argument('--self-test', action='store_true', help='Run built-in unit self-test and exit')
     args = parser.parse_args()
