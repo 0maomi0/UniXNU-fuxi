@@ -19,6 +19,7 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
+#include "FormatAlias.h"
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -101,6 +102,19 @@ extern "C" uint32_t fuxi_mm_rail_active_mask(void) __attribute__((weak_import));
 extern "C" uint32_t fuxi_mm_rail_clients_mask(void) __attribute__((weak_import));
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" volatile uint32_t native_adreno_surface_waits[5];
+extern "C" uint32_t fuxi_surface_format_original(OSObject *);
+/* IOSurface::getPixelFormat for the display, the camera and the scaler. */
+extern "C" uint32_t native_legacy_surface_format(OSObject *surface)
+{
+    static uint32_t alias = ~0u;
+    if (alias == ~0u) {
+        uint32_t on = 0;
+        PE_parse_boot_argn("cam-format-alias", &on, sizeof on);
+        alias = on ? 1 : 0;
+    }
+    const uint32_t format = fuxi_surface_format_original(surface);
+    return alias ? fuxiPlainFormat(format) : format;
+}
 extern "C" void native_legacy_direct_snapshot(void);
 extern "C" volatile uint32_t native_data_persist_state, native_data_persist_header, native_data_write_back;
 extern "C" volatile uint64_t native_data_persist_pages, native_data_persist_writes, native_data_persist_syncs,

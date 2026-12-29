@@ -1558,7 +1558,7 @@
   "_native_legacy_surface_width": "0xfffffe000a332c08",
   "_native_legacy_surface_height": "0xfffffe000a332c14",
   "_native_legacy_surface_stride": "0xfffffe000a332c2c",
-  "_native_legacy_surface_format": "0xfffffe000a332bf0",
+  "_fuxi_surface_format_original": "0xfffffe000a332bf0",
   "_native_legacy_surface_planes": "0xfffffe000a332c5c",
   "_native_legacy_vsync_notify": "0xfffffe000a190d94",
   "_native_legacy_set_refresh_properties": "0xfffffe000a194f68",
