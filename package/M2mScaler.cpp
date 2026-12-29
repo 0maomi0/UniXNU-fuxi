@@ -22,7 +22,8 @@
  * lets VideoToolbox register the scaler for its pixel transfers (see refusesVideoToolbox). Off unless set to 1:
  *   m2m-linger     keep the GPU connection for 5 s after the last client: VideoToolbox opens a client per frame
  *   m2m-cache      keep imported surfaces wired and mapped until idle for 1 s
- *   m2m-fence      wait for another client's writes by their fence instead of polling */
+ *   m2m-fence      wait for another client's writes by their fence instead of polling
+ *   m2m-coherent   map the destination coherent with the CPU caches: no cache maintenance over it */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -107,7 +108,7 @@ constexpr uint64_t kSlotBytes = 0x10000000ull;       /* one imported surface's a
 constexpr uint64_t kWaitNs = 1000000000ull, kLingerNs = 5000000000ull, kIdleNs = 1000000000ull, kCacheBytes = 0x10000000ull;
 constexpr uint32_t kPluginPriorityNormal = 1, kWritersMs = 500;
 
-unsigned gMode, gVideoToolbox, gLinger, gCache, gFence;
+unsigned gMode, gVideoToolbox, gLinger, gCache, gFence, gCoherent;
 const OSMetaClass *gServiceMeta, *gClientMeta;
 
 struct Filter {uint32_t v, h, used; uint32_t c[M2mFilterWords];};
@@ -267,9 +268,11 @@ private:
         IOReturn s = native_adreno_service_import(client_, memory, &out->handle);
         if (s) return s;
         out->iova = base_ + (gCache ? 9 + uint64_t(slot) : 1 + slot_++ % 8) * kSlotBytes;   /* successive imports use different addresses */
-        const NativeAdrenoAbiBoMap ask{out->handle, out->iova, write ? 3u : 1u, 0, 2, 0};
+        const NativeAdrenoAbiBoMap ask{out->handle, out->iova, write ? 3u : 1u, 0, 2, 0}, coherent{out->handle, out->iova, 3, 1, 3, 0};
         NativeAdrenoAbiBoMapReply at{};
-        s = call(NativeAdrenoMethodBoMap, &ask, sizeof ask, &at, sizeof at);
+        /* The driver refuses the coherent form for memory its owner maps uncached. */
+        s = write && gCoherent ? call(NativeAdrenoMethodBoMap, &coherent, sizeof coherent, &at, sizeof at) : kIOReturnUnsupported;
+        if (s) s = call(NativeAdrenoMethodBoMap, &ask, sizeof ask, &at, sizeof at);
         if (s) (void)unmap(out);
         return s;
     }
@@ -893,6 +896,7 @@ void fuxi_m2m_probe(void)
     PE_parse_boot_argn("m2m-linger", &gLinger, sizeof gLinger);
     PE_parse_boot_argn("m2m-cache", &gCache, sizeof gCache);
     PE_parse_boot_argn("m2m-fence", &gFence, sizeof gFence);
+    PE_parse_boot_argn("m2m-coherent", &gCoherent, sizeof gCoherent);
     if (gMode != 1 && gMode != 2) return;
     const OSSymbol *name = OSSymbol::withCString("AppleM2ScalerCSCDriver");
     const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
@@ -908,5 +912,5 @@ void fuxi_m2m_probe(void)
     if (registered) {IOLog("[m2m] class registration failed 0x%x\n", registered); return;}
     FuxiM2mScaler *scaler = new FuxiM2mScaler;
     const bool ok = scaler && scaler->init() && scaler->publish();
-    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u cache=%u fence=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger, gCache, gFence);
+    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u cache=%u fence=%u coherent=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger, gCache, gFence, gCoherent);
 }
