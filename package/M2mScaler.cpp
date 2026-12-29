@@ -20,7 +20,8 @@
  *
  * Boot arguments: m2m=0 (default) publishes nothing; m2m=1 publishes the service to cameracaptured; m2m=2 to every process. m2m-vt=1 also
  * lets VideoToolbox register the scaler for its pixel transfers (see refusesVideoToolbox). Off unless set to 1:
- *   m2m-linger     keep the GPU connection for 5 s after the last client: VideoToolbox opens a client per frame */
+ *   m2m-linger     keep the GPU connection for 5 s after the last client: VideoToolbox opens a client per frame
+ *   m2m-cache      keep imported surfaces wired and mapped until idle for 1 s */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -99,12 +100,12 @@ constexpr uint64_t kHints = 0x100 /* OptOutBlitClip */ | 0x200 /* LockInScaler *
     0x80000000000000ull /* DefaultChromaDownsample */ | 0x200000000000000ull /* LegacyOddSizeYCbCrPixelExtension */;
 
 constexpr const char *kDictKey = "IOSurfaceAcceleratorCapabilitiesDict";
-constexpr uint32_t kCodeStride = 0x4000, kCoefAt = M2mShaderCount * kCodeStride, kCmdAt = kCoefAt + 0x2000, kBoBytes = kCoefAt + 0x8000, kStampAt = kBoBytes - 64, kFilters = 8, kKinds = 24, kWindow = 256;
+constexpr uint32_t kCodeStride = 0x4000, kCoefAt = M2mShaderCount * kCodeStride, kCmdAt = kCoefAt + 0x2000, kBoBytes = kCoefAt + 0x8000, kStampAt = kBoBytes - 64, kFilters = 8, kKinds = 24, kWindow = 256, kCached = 24;
 constexpr uint64_t kSlotBytes = 0x10000000ull;       /* one imported surface's address range */
-constexpr uint64_t kWaitNs = 1000000000ull, kLingerNs = 5000000000ull;
+constexpr uint64_t kWaitNs = 1000000000ull, kLingerNs = 5000000000ull, kIdleNs = 1000000000ull, kCacheBytes = 0x10000000ull;
 constexpr uint32_t kPluginPriorityNormal = 1, kWritersMs = 500;
 
-unsigned gMode, gVideoToolbox, gLinger;
+unsigned gMode, gVideoToolbox, gLinger, gCache;
 const OSMetaClass *gServiceMeta, *gClientMeta;
 
 struct Filter {uint32_t v, h, used; uint32_t c[M2mFilterWords];};
@@ -171,7 +172,7 @@ public:
         IOMemoryDescriptor *memory = nullptr;
         IOOptionBits options = 0;
         s = call(NativeAdrenoMethodGetDeviceInfo, nullptr, 0, &info, sizeof info);
-        if (!s && (info.chip_id != 0x43050a01u || info.va_size < 9 * kSlotBytes)) s = kIOReturnUnsupported;
+        if (!s && (info.chip_id != 0x43050a01u || info.va_size < (9 + kCached) * kSlotBytes)) s = kIOReturnUnsupported;
         if (!s) s = call(NativeAdrenoMethodSetPriority, &priority, sizeof priority, nullptr, 0);
         if (!s) s = call(NativeAdrenoMethodBoAlloc, &alloc, sizeof alloc, &made, sizeof made);
         if (!s) {
@@ -201,29 +202,47 @@ public:
         client_->release();
         client_ = nullptr;
         dead = false;
+        for (Cached &c : cache_) if (c.memory) {c.memory->release(); c = Cached{};}      /* unwired with the connection */
+        live = 0; bytes = 0;
     }
     struct Import {uint64_t handle, iova;};
+    /* With m2m-cache=1 an import stays wired and mapped until it has been idle for a second. An entry holds the surface's memory descriptor, which
+     * cannot be reused for other memory meanwhile, and is made anew when its first page or length differs or it must become writable. */
+    struct Cached {IOMemoryDescriptor *memory; uint64_t first, bytes, used; Import in; bool write, held;};
+    uint32_t hits = 0, misses = 0, live = 0;
+    uint64_t bytes = 0;
     IOReturn import(IOMemoryDescriptor *memory, bool write, Import *out, uint32_t *writersUs) {
         *out = Import{};
-        const uint64_t bytes = memory->getLength();
-        if (!bytes || (bytes & 4095) || bytes > kSlotBytes) return kIOReturnUnsupported;
-        IOReturn s = native_adreno_service_import(client_, memory, &out->handle);
-        if (s) return s;
-        out->iova = base_ + (1 + slot_++ % 8) * kSlotBytes;   /* successive imports use different addresses */
-        const NativeAdrenoAbiBoMap map{out->handle, out->iova, write ? 3u : 1u, 0, 2, 0};
-        NativeAdrenoAbiBoMapReply at{};
-        s = call(NativeAdrenoMethodBoMap, &map, sizeof map, &at, sizeof at);
+        Cached *kept = nullptr;
+        IOReturn s = gCache ? find(memory, write, &kept) : map(memory, write, 0, out);
+        if (kept) {*out = kept->in; kept->held = true;}
         /* What another client's GPU work still writes is not there to be read, and must not land on top of this result. */
-        IOByteCount run = 0;
-        const uint64_t first = s ? 0 : memory->getPhysicalSegment(0, &run, kIOMemoryMapperNone);
+        const uint64_t first = s ? 0 : firstPage(memory);
         uint64_t mark = mach_absolute_time();
-        if (!s) s = first ? native_adreno_service_wait_writers(first & ~4095ull, kWritersMs) : kIOReturnVMError;
+        if (!s) s = first ? native_adreno_service_wait_writers(first, kWritersMs) : kIOReturnVMError;
         *writersUs += lap(&mark);
         if (s) (void)drop(out);
         return s;
     }
+    /* Lets go of the entries idle for `ns`, or of the longest idle one alone. False when there was none. */
+    bool trim(uint64_t ns, bool oldest = false) {
+        Cached *old = nullptr;
+        bool any = false;
+        for (Cached &c : cache_) {
+            if (!c.memory || c.held) continue;
+            if (oldest) {if (!old || c.used < old->used) old = &c;}
+            else if (passed(c.used, ns)) any = forget(&c) || any;
+        }
+        return old ? forget(old) : any;
+    }
     /* False when the GPU still holds the pages: they stay wired with the connection. */
     bool drop(Import *in) {
+        for (Cached &c : cache_) if (in->handle && c.memory && c.in.handle == in->handle) {c.held = false; c.used = mach_absolute_time(); *in = Import{}; return true;}
+        return unmap(in);
+    }
+private:
+    static uint64_t firstPage(IOMemoryDescriptor *memory) {IOByteCount run = 0; return memory->getPhysicalSegment(0, &run, kIOMemoryMapperNone) & ~4095ull;}
+    bool unmap(Import *in) {
         if (in->handle) {
             const NativeAdrenoAbiBoFree ask{in->handle};
             if (call(NativeAdrenoMethodBoFree, &ask, sizeof ask, nullptr, 0)) return false;
@@ -231,6 +250,51 @@ public:
         *in = Import{};
         return true;
     }
+    IOReturn map(IOMemoryDescriptor *memory, bool write, unsigned slot, Import *out) {
+        const uint64_t length = memory->getLength();
+        if (!length || (length & 4095) || length > kSlotBytes) return kIOReturnUnsupported;
+        IOReturn s = native_adreno_service_import(client_, memory, &out->handle);
+        if (s) return s;
+        out->iova = base_ + (gCache ? 9 + uint64_t(slot) : 1 + slot_++ % 8) * kSlotBytes;   /* successive imports use different addresses */
+        const NativeAdrenoAbiBoMap ask{out->handle, out->iova, write ? 3u : 1u, 0, 2, 0};
+        NativeAdrenoAbiBoMapReply at{};
+        s = call(NativeAdrenoMethodBoMap, &ask, sizeof ask, &at, sizeof at);
+        if (s) (void)unmap(out);
+        return s;
+    }
+    bool forget(Cached *c) {
+        if (!unmap(&c->in)) return false;
+        c->memory->release();
+        bytes -= c->bytes; --live;
+        *c = Cached{};
+        return true;
+    }
+    IOReturn find(IOMemoryDescriptor *memory, bool write, Cached **out) {
+        const uint64_t length = memory->getLength();
+        for (Cached &c : cache_) if (c.memory == memory) {
+            if (c.bytes == length && c.first == firstPage(memory) && (c.write || !write)) {++hits; *out = &c; return kIOReturnSuccess;}
+            if (c.held || !forget(&c)) return kIOReturnBusy;
+        }
+        while (live && bytes + length > kCacheBytes && trim(0, true)) {}
+        for (unsigned tries = 0; tries < 2; ++tries) {
+            for (Cached &c : cache_) if (!c.memory) {
+                Import made{};
+                IOReturn s = map(memory, write, unsigned(&c - cache_), &made);
+                /* An idle entry may share pages with this surface under other attributes. */
+                if (s && s != kIOReturnUnsupported && trim(0)) s = map(memory, write, unsigned(&c - cache_), &made);
+                if (s) return s;
+                memory->retain();
+                c = Cached{memory, firstPage(memory), length, 0, made, write, false};
+                ++misses; ++live; bytes += length;
+                *out = &c;
+                return kIOReturnSuccess;
+            }
+            if (!trim(0, true)) break;
+        }
+        return kIOReturnNoResources;
+    }
+    Cached cache_[kCached] = {};
+public:
     static size_t stamp(uint32_t *out, uint64_t at) {
         const size_t n = sizeof m2m_stamp / 4;
         memcpy(out, m2m_stamp, sizeof m2m_stamp);
@@ -511,10 +575,11 @@ void FuxiM2mScaler::work()
     thread_set_thread_name(current_thread(), "m2m-scaler");
     uint64_t usedAt = 0;
     for (;;) {
+        if (gpu_.live) (void)gpu_.trim(kIdleNs);
         IOLockLock(lock_);
         const bool keep = idle_ && gLinger && !passed(usedAt, kLingerNs);
         if (!request_ && (!idle_ || keep)) {
-            if (keep) {
+            if (keep || gpu_.live) {
                 uint64_t deadline = 0;
                 clock_interval_to_deadline(500, 1000000, &deadline);
                 (void)IOLockSleepDeadline(lock_, &request_, deadline, THREAD_UNINT);
@@ -649,10 +714,12 @@ void FuxiM2mScaler::show()
                  k.count, k.failures, uint32_t(k.us / n), k.maxUs, uint32_t(k.gpuUs / n));
         if (OSString *v = OSString::withCString(line)) {(void)kinds->setObject(v); v->release();}
     }
+    snprintf(line, sizeof line, "hits %u misses %u live %u MiB %u", gpu_.hits, gpu_.misses, gpu_.live, uint32_t(gpu_.bytes >> 20));
     const uint32_t numbers[] = {transforms_, failures_, lastStatus_, peak_[Total], opened_, w.count ? uint32_t(w.mhz / w.count) : 0, unlisted_};
     IOLockUnlock(stats_);
     static constexpr const char *names[] = {"M2mTransforms", "M2mFailures", "M2mLastStatus", "M2mMaxMicroseconds", "M2mClientOpens", "M2mGpuMHz", "M2mKindsUnlisted"};
     for (unsigned i = 0; i < sizeof numbers / sizeof numbers[0]; ++i) setProperty(names[i], numbers[i], 32);
+    if (gCache) setProperty("M2mSurfaces", line);
     setProperty("M2mStages", stages);
     setProperty("M2mKinds", kinds);
     stages->release();
@@ -813,6 +880,7 @@ void fuxi_m2m_probe(void)
     PE_parse_boot_argn("m2m", &gMode, sizeof gMode);
     PE_parse_boot_argn("m2m-vt", &gVideoToolbox, sizeof gVideoToolbox);
     PE_parse_boot_argn("m2m-linger", &gLinger, sizeof gLinger);
+    PE_parse_boot_argn("m2m-cache", &gCache, sizeof gCache);
     if (gMode != 1 && gMode != 2) return;
     const OSSymbol *name = OSSymbol::withCString("AppleM2ScalerCSCDriver");
     const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
@@ -828,5 +896,5 @@ void fuxi_m2m_probe(void)
     if (registered) {IOLog("[m2m] class registration failed 0x%x\n", registered); return;}
     FuxiM2mScaler *scaler = new FuxiM2mScaler;
     const bool ok = scaler && scaler->init() && scaler->publish();
-    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger);
+    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u cache=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger, gCache);
 }
