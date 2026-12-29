@@ -437,6 +437,25 @@ def fetch_tele_sources(cache: Path) -> dict[str, Path]:
             for dev, (url, files) in TELE_SOURCES.items()}
 
 
+def use_ev_bracket(data: dict) -> int:
+    """Describe rear sensor formats without a short exposure beside every frame. CMCapture then asks for the
+    underexposed frame of an HDR photo as a frame of its own (MainExposureBias -2, 0x1b0a3fd68). The formats have to
+    match those of the driver, which reports them this way with the boot argument h16-bracket=1. Apple turns the short
+    exposure off with the same value in Video-FES-120 of the Back Ultra Wide Camera."""
+    count = 0
+    nodes: list = [data['AVCaptureDevices']]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, dict):
+            if node.get('SIFREnabled') is True:
+                node['SIFREnabled'] = False
+                count += 1
+            nodes.extend(node.values())
+        elif isinstance(node, list):
+            nodes.extend(node)
+    return count
+
+
 def transform_device_info_base(data: dict) -> tuple[dict, dict[str, int]]:
     out = copy.deepcopy(data)
     stats: dict[str, int] = {}
@@ -509,7 +528,8 @@ def write_binary_plist(data: dict, dest: Path, use_plutil: bool = True) -> str:
 
 
 def stage_v57_overlay(os_root: Path, output_dir: Path, use_plutil: bool = True,
-                      tele_sources: dict[str, Path] | None = None, calibration: Path | None = None) -> dict:
+                      tele_sources: dict[str, Path] | None = None, calibration: Path | None = None,
+                      ev_bracket: bool = False) -> dict:
     src_v57 = os_root / 'System/Library/PrivateFrameworks/CMCapture.framework/V57'
     if not src_v57.is_dir():
         raise SystemExit(f'Missing V57 CMCapture directory in OS mount: {src_v57}')
@@ -534,6 +554,8 @@ def stage_v57_overlay(os_root: Path, output_dir: Path, use_plutil: bool = True,
     if tele_sources is not None:
         avc_in = add_tele_session(avc_in, tele_sources, calibration)
     avc_data, avc_stats = transform_avcapture_session(avc_in)
+    if ev_bracket:
+        avc_stats['single_exposure_formats'] = use_ev_bracket(avc_data)
     avc_dst = out_v57 / 'AVCaptureSession.plist'
     avc_sha = write_binary_plist(avc_data, avc_dst, use_plutil=use_plutil)
     files_report['AVCaptureSession.plist'] = {
@@ -760,6 +782,8 @@ def main() -> None:
     parser.add_argument('--tele-cache', type=Path, help='Directory for the official files of --tele-output')
     parser.add_argument('--camera-calibration', type=Path,
                         help='Directory with com.xiaomi.dcal.wu.bin and com.xiaomi.dcal.wt3.bin of the phone')
+    parser.add_argument('--ev-bracket', action='store_true',
+                        help='Rear sensor formats without a short exposure, for the boot argument h16-bracket=1')
     parser.add_argument('--no-plutil', action='store_true', help='Serialize via Python plistlib binary')
     parser.add_argument('--self-test', action='store_true', help='Run built-in unit self-test and exit')
     args = parser.parse_args()
@@ -772,12 +796,12 @@ def main() -> None:
         parser.error('--os-root and --output are required unless --self-test is set')
 
     report = stage_v57_overlay(args.os_root, args.output, use_plutil=not args.no_plutil,
-                               calibration=args.camera_calibration)
+                               calibration=args.camera_calibration, ev_bracket=args.ev_bracket)
     print(f"PASS: staged {len(report['files'])} V57 CMCapture capability plists -> {args.output / 'V57'}")
     if args.tele_output:
         sources = fetch_tele_sources(args.tele_cache or args.tele_output / 'sources')
         report = stage_v57_overlay(args.os_root, args.tele_output, use_plutil=not args.no_plutil, tele_sources=sources,
-                                   calibration=args.camera_calibration)
+                                   calibration=args.camera_calibration, ev_bracket=args.ev_bracket)
         print(f"PASS: staged {len(report['files'])} telephoto CMCapture plists -> {args.tele_output / 'V57'}")
 
 
