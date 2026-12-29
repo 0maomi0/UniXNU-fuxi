@@ -40,6 +40,10 @@ switch-over rules and the sensor limits. Lens data are those of the Xiaomi 13 se
 (com.xiaomi.dcal.wu.bin and com.xiaomi.dcal.wt3.bin of its persist partition). The staged overlay then belongs to that
 phone. With --patch-session IN OUT only the AVCaptureSession.plist of an overlay is rewritten; the result goes to
 /private/var/ngpu/cmcapture-tele or cmcapture-v57 of the phone and never to the repository.
+
+--drop-missing-modes IN OUT marks the video formats that have no sensor mode on the Xiaomi 13 as Unsupported, in an
+AVCaptureSession.plist or a Front*-DeviceInfoBase.plist. The official files do the same for the 4K 120 fps of the
+iPhone 16 Pro, which only its wide camera has.
 """
 import argparse
 from collections import Counter
@@ -376,6 +380,41 @@ def patch_session(source: Path, target: Path, calibration: Path) -> dict[str, di
                 list(ports), calibration)
     if not changed:
         raise SystemExit(f'{source}: no virtual rear camera')
+    target.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY, sort_keys=False))
+    return changed
+
+
+# Formats without a sensor mode (com.qti.sensormodule.fuxi_*): OV13B10 has 2000x1500 at 60 fps and nothing faster, S5K3K1 has
+# 3648x2052 at 60 fps and nothing faster, OV32C reads 3264x2448 landscape, less than half of a 4K portrait image.
+_SLOW_MOTION = ('1080p120', '1080p240', '720p240')
+_SLOW_MOTION_STREAMS = ('Video-120', 'Video-FES-120', 'Video-Binned-240', 'Video-Binned-FES-240')
+MISSING_MODES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    'Back Ultra Wide Camera': (('UHD60', *_SLOW_MOTION), ('Video-60', *_SLOW_MOTION_STREAMS)),
+    'Back Telephoto Camera': (_SLOW_MOTION, _SLOW_MOTION_STREAMS),
+    'Back Dual Wide Camera': (('UHD60', *_SLOW_MOTION), ()),
+    'Back Triple Camera': (('UHD60', *_SLOW_MOTION), ()),
+    'Back Dual Camera': (_SLOW_MOTION, ()),
+    'Front': (('UHD30', 'UHD60', 'UHD30-16x9', 'UHD30-9x16', 'UHD60-16x9', 'UHD60-9x16'), ()),
+}
+
+
+def drop_missing_modes(source: Path, target: Path) -> dict[str, list[str]]:
+    """The plist with MISSING_MODES marked the way AVCaptureSession.plist of the V53 marks UHD120 and Video-120."""
+    data = plistlib.loads(source.read_bytes())
+    devices = {d.get('uniqueName'): d for d in data.get('AVCaptureDevices', [])} or {'Front': data}
+    changed = {}
+    for name, (formats, streams) in MISSING_MODES.items():
+        multi = devices.get(name, {}).get('MultiStream', devices.get(name, {}))
+        have = multi.get('AVCaptureDeviceFormats', {})
+        for key in formats:
+            if key in have or name != 'Front':
+                have.setdefault(key, {})['Unsupported'] = True
+        if name in devices:
+            for key in streams:
+                multi.setdefault('FigCaptureStreamFormats', {}).setdefault(key, {})['Unsupported'] = True
+            changed[name] = [k for k in formats if have.get(k, {}).get('Unsupported')]
+    if not any(changed.values()):
+        raise SystemExit(f'{source}: no camera formats')
     target.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY, sort_keys=False))
     return changed
 
@@ -778,6 +817,8 @@ def main() -> None:
                         help='Directory with com.xiaomi.dcal.wu.bin and com.xiaomi.dcal.wt3.bin of the phone')
     parser.add_argument('--patch-session', type=Path, nargs=2, metavar=('IN', 'OUT'),
                         help='Write the AVCaptureSession.plist IN with the values of --camera-calibration to OUT')
+    parser.add_argument('--drop-missing-modes', type=Path, nargs=2, metavar=('IN', 'OUT'),
+                        help='Mark the video formats of IN that have no sensor mode as Unsupported, write OUT')
     parser.add_argument('--no-plutil', action='store_true', help='Serialize via Python plistlib binary')
     parser.add_argument('--self-test', action='store_true', help='Run built-in unit self-test and exit')
     args = parser.parse_args()
@@ -786,6 +827,10 @@ def main() -> None:
         run_self_test()
         return
 
+    if args.drop_missing_modes:
+        for name, formats in drop_missing_modes(*args.drop_missing_modes).items():
+            print(f'{name}: {", ".join(formats)}')
+        return
     if args.patch_session:
         if not args.camera_calibration:
             parser.error('--patch-session needs --camera-calibration')
