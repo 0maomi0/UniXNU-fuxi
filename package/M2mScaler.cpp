@@ -23,7 +23,9 @@
  *   m2m-linger     keep the GPU connection for 5 s after the last client: VideoToolbox opens a client per frame
  *   m2m-cache      keep imported surfaces wired and mapped until idle for 1 s
  *   m2m-fence      wait for another client's writes by their fence instead of polling
- *   m2m-coherent   map the destination coherent with the CPU caches: no cache maintenance over it */
+ *   m2m-coherent   map the destination coherent with the CPU caches: no cache maintenance over it
+ *   m2m-convert    8 and 10 bit samples and full and video range convert, and surfaces whose primaries or transfer functions differ are
+ *                  refused instead of copied */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -59,6 +61,7 @@ uint64_t fuxi_surface_plane_offset(OSObject *surface, uint32_t plane);
 uint64_t fuxi_surface_plane_stride(OSObject *surface, uint32_t plane);
 uint64_t fuxi_surface_plane_width(OSObject *surface, uint32_t plane);
 uint64_t fuxi_surface_plane_height(OSObject *surface, uint32_t plane);
+void fuxi_surface_attachments(OSObject *surface, void *out, size_t *bytes);   /* IOSurface::getBulkAttachments */
 /* drivers/Adreno740: a kernel service's GPU connection, memory for it, and the writers of a surface on either ring */
 IOReturn native_adreno_open_service_client(IOUserClient **handler) __attribute__((weak_import));
 IOReturn native_adreno_service_import(IOUserClient *client, IOMemoryDescriptor *descriptor, uint64_t *handle) __attribute__((weak_import));
@@ -108,7 +111,7 @@ constexpr uint64_t kSlotBytes = 0x10000000ull;       /* one imported surface's a
 constexpr uint64_t kWaitNs = 1000000000ull, kLingerNs = 5000000000ull, kIdleNs = 1000000000ull, kCacheBytes = 0x10000000ull;
 constexpr uint32_t kPluginPriorityNormal = 1, kWritersMs = 500;
 
-unsigned gMode, gVideoToolbox, gLinger, gCache, gFence, gCoherent;
+unsigned gMode, gVideoToolbox, gLinger, gCache, gFence, gCoherent, gConvert;
 const OSMetaClass *gServiceMeta, *gClientMeta;
 
 struct Filter {uint32_t v, h, used; uint32_t c[M2mFilterWords];};
@@ -116,9 +119,26 @@ struct Filter {uint32_t v, h, used; uint32_t c[M2mFilterWords];};
  * ahead on the ring and the way back to the thread. Queue is the wait for the service's thread. */
 enum Stage {Lookup, Queue, Connect, Import, Writers, Submit, Wait, Gpu_, Free, Total, OpenClient, Stages};
 constexpr const char *kStageNames[Stages] = {"lookup", "queue", "connect", "import", "writers", "submit", "wait", "gpu", "free", "total", "open"};
-struct Request {const Transform *t; const M2mFormat *format; OSObject *src, *dst; const uint32_t *filter; IOReturn status; uint32_t us[Stages]; bool done;};
+struct Request {const Transform *t; const M2mFormat *format, *from; OSObject *src, *dst; const uint32_t *filter; IOReturn status; uint32_t us[Stages]; bool done;};
+struct Colour {uint8_t matrix, primaries, transfer;};      /* H.273 code points; 0 and 2 unspecified */
+Colour colourOf(OSObject *surface)
+{
+    uint8_t all[0x84] = {};
+    size_t bytes = sizeof all;
+    fuxi_surface_attachments(surface, all, &bytes);
+    return {all[0x3a], all[0x3b], all[0x3c]};      /* IOSurfaceColorAndSpatialKeysStruct */
+}
+/* Whether Apple's scaler leaves the colours alone between two surfaces: it converts when the primaries or the transfer function differ, and passes
+ * the samples of another matrix. VideoToolbox names all three on both surfaces before it asks. */
+bool sameColours(const Colour &a, const Colour &b)
+{
+    const auto curve = [](uint8_t t) {return t == 6 || t == 14 || t == 15 ? uint8_t(1) : t;};      /* one curve under four numbers */
+    const auto same = [](uint8_t x, uint8_t y) {return !x || !y || x == 2 || y == 2 || x == y;};
+    return same(a.primaries, b.primaries) && same(curve(a.transfer), curve(b.transfer));
+}
+
 /* What the requests of one shape cost. */
-struct Kind {uint32_t format, sw, sh, dw, dh, flags, count, failures, maxUs; uint64_t us, gpuUs;};
+struct Kind {uint32_t from, format, sw, sh, dw, dh, flags, count, failures, maxUs; uint64_t us, gpuUs;};
 struct Window {uint32_t count, max[Stages]; uint64_t sum[Stages], mhz;};
 
 
@@ -636,7 +656,7 @@ IOReturn FuxiM2mScaler::perform(Request &r)
 {
     const Transform &t = *r.t;
     M2mJob j{};
-    j.format = r.format;
+    j.format = r.format; j.from = r.from;
     j.sx = t.sx; j.sy = t.sy; j.sw = t.sw; j.sh = t.sh; j.dx = t.dx; j.dy = t.dy; j.dw = t.dw; j.dh = t.dh;
     j.transform = uint32_t(t.flags & kTransformBits);
     j.fill = t.flags & kWriteOnly;
@@ -644,7 +664,7 @@ IOReturn FuxiM2mScaler::perform(Request &r)
     j.filter = r.filter;
     IOMemoryDescriptor *src = j.fill ? nullptr : native_legacy_surface_descriptor(r.src), *dst = native_legacy_surface_descriptor(r.dst);
     if ((!j.fill && !src) || !dst) return kIOReturnBadArgument;
-    if ((src && !describe(r.src, *j.format, src->getLength(), 0, &j.src)) || !describe(r.dst, *j.format, dst->getLength(), 0, &j.dst) || !m2mCheck(j)) return kIOReturnUnsupported;
+    if ((src && !describe(r.src, *j.from, src->getLength(), 0, &j.src)) || !describe(r.dst, *j.format, dst->getLength(), 0, &j.dst) || !m2mCheck(j)) return kIOReturnUnsupported;
     uint64_t mark = mach_absolute_time();
     IOReturn s = gpu_.open();
     r.us[Connect] = lap(&mark);
@@ -672,7 +692,7 @@ void FuxiM2mScaler::count(const Request &r, IOReturn status, uint32_t from, uint
     static constexpr uint16_t mhz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};    /* the governor's levels (GpuDcvsPolicy.h) */
     const Transform &t = *r.t;
     const uint32_t level = &native_gpu_dcvs ? native_gpu_dcvs[1] : 0, us = r.us[Total];
-    const uint32_t shape[6] = {to, uint32_t(t.sw >> 16), uint32_t(t.sh >> 16), t.dw, t.dh, uint32_t(t.flags & (kTransformBits | kCustomFilter)) | (t.flags & kWriteOnly ? 0x100u : 0u)};
+    const uint32_t shape[7] = {from, to, uint32_t(t.sw >> 16), uint32_t(t.sh >> 16), t.dw, t.dh, uint32_t(t.flags & (kTransformBits | kCustomFilter)) | (t.flags & kWriteOnly ? 0x100u : 0u)};
     const uint64_t now = mach_absolute_time();
     IOLockLock(stats_);
     const uint32_t done = ++(status ? failures_ : transforms_);
@@ -688,9 +708,9 @@ void FuxiM2mScaler::count(const Request &r, IOReturn status, uint32_t from, uint
         if (now_.count == kWindow) {last_ = now_; now_ = Window{};}
     }
     Kind *k = nullptr;
-    for (Kind &i : kinds_) if (!(i.count | i.failures) || !memcmp(&i.format, shape, sizeof shape)) {k = &i; break;}
+    for (Kind &i : kinds_) if (!(i.count | i.failures) || !memcmp(&i.from, shape, sizeof shape)) {k = &i; break;}
     if (k) {
-        memcpy(&k->format, shape, sizeof shape);
+        memcpy(&k->from, shape, sizeof shape);
         if (status) ++k->failures;
         else {++k->count; k->us += us; k->gpuUs += r.us[Gpu_]; if (us > k->maxUs) k->maxUs = us;}
     } else ++unlisted_;
@@ -723,8 +743,9 @@ void FuxiM2mScaler::show()
     }
     for (const Kind &k : kinds_) {
         if (!(k.count | k.failures)) break;
-        const uint32_t n = k.count ? k.count : 1, f = k.format;
-        snprintf(line, sizeof line, "%c%c%c%c %ux%u->%ux%u f%u n %u fail %u avg %u max %u gpu %u", letter(f, 0), letter(f, 1), letter(f, 2), letter(f, 3), k.sw, k.sh, k.dw, k.dh, k.flags,
+        const uint32_t n = k.count ? k.count : 1, f = k.from, d = k.format;
+        snprintf(line, sizeof line, "%c%c%c%c %ux%u->%c%c%c%c %ux%u f%u n %u fail %u avg %u max %u gpu %u", letter(f, 0), letter(f, 1), letter(f, 2), letter(f, 3), k.sw, k.sh,
+                 letter(d, 0), letter(d, 1), letter(d, 2), letter(d, 3), k.dw, k.dh, k.flags,
                  k.count, k.failures, uint32_t(k.us / n), k.maxUs, uint32_t(k.gpuUs / n));
         if (OSString *v = OSString::withCString(line)) {(void)kinds->setObject(v); v->release();}
     }
@@ -817,9 +838,10 @@ IOReturn FuxiM2mClient::transform(const Transform &t)
     OSObject *dst = native_legacy_surface_lookup(root, t.dst, task_), *src = fill || !dst ? nullptr : native_legacy_surface_lookup(root, t.src, task_);
     IOReturn s = dst && (fill || src) ? kIOReturnSuccess : kIOReturnBadArgument;
     const uint32_t cc = dst ? native_legacy_surface_format(dst) : 0, sc = src ? native_legacy_surface_format(src) : cc;
-    const M2mFormat *format = m2mFormat(cc);
-    if (!s && (!format || sc != cc)) s = kIOReturnUnsupported;
-    Request r{&t, format, src, dst, nullptr, kIOReturnSuccess, {}, false};
+    const M2mFormat *format = m2mFormat(cc), *from = m2mFormat(sc);
+    if (!s && (!format || !from || (sc != cc && !gConvert))) s = kIOReturnUnsupported;
+    if (!s && src && gConvert && !sameColours(colourOf(src), colourOf(dst))) s = kIOReturnUnsupported;
+    Request r{&t, format, from, src, dst, nullptr, kIOReturnSuccess, {}, false};
     uint32_t *filter = nullptr;
     if (!s && !fill && (t.flags & kCustomFilter)) {
         filter = IONewData(uint32_t, M2mFilterWords);
@@ -897,6 +919,7 @@ void fuxi_m2m_probe(void)
     PE_parse_boot_argn("m2m-cache", &gCache, sizeof gCache);
     PE_parse_boot_argn("m2m-fence", &gFence, sizeof gFence);
     PE_parse_boot_argn("m2m-coherent", &gCoherent, sizeof gCoherent);
+    PE_parse_boot_argn("m2m-convert", &gConvert, sizeof gConvert);
     if (gMode != 1 && gMode != 2) return;
     const OSSymbol *name = OSSymbol::withCString("AppleM2ScalerCSCDriver");
     const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
@@ -912,5 +935,5 @@ void fuxi_m2m_probe(void)
     if (registered) {IOLog("[m2m] class registration failed 0x%x\n", registered); return;}
     FuxiM2mScaler *scaler = new FuxiM2mScaler;
     const bool ok = scaler && scaler->init() && scaler->publish();
-    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u cache=%u fence=%u coherent=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger, gCache, gFence, gCoherent);
+    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u cache=%u fence=%u coherent=%u convert=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger, gCache, gFence, gCoherent, gConvert);
 }

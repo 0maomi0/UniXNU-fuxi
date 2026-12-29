@@ -178,7 +178,8 @@ static nir_shader *m2m_build(const nir_shader_compiler_options *o, const M2mClas
             nir_def *scale = nir_fdiv(b, nir_imm_float(b, 1.0f / 16777216.0f), nir_u2f32(b, nir_ishl(b, g.i(1), lsb)));
             nir_def *packed = NULL;
             for (unsigned m = 0; m < k.comps; ++m) {
-                nir_def *q = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, nir_channel(b, nir_load_var(b, acc), m), scale), 0.5)));
+                nir_def *v = nir_fmul(b, nir_channel(b, nir_load_var(b, acc), m), scale);
+                nir_def *q = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fadd(b, nir_fmul(b, v, g.u(M2mGain)), g.u(M2mBias)), 0.5)));
                 q = nir_ishl(b, nir_imax(b, nir_imin(b, q, limit), g.i(0)), lsb);
                 q = nir_ishl_imm(b, q, m * 8 * k.bytes);
                 packed = packed ? nir_ior(b, packed, q) : q;
@@ -251,8 +252,51 @@ static nir_shader *m2m_build_copy(const nir_shader_compiler_options *o, unsigned
     nir_pop_if(b, NULL);
     return b->shader;
 }
+/* One sample in, one out, between 8 and 10 bit samples and full and video range; any flip or rotation, no scaling. */
+static nir_shader *m2m_build_convert(const nir_shader_compiler_options *o)
+{
+    nir_builder bs = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, o, "m2m-convert"), *b = &bs;
+    b->shader->info.workgroup_size[0] = M2mLocalX; b->shader->info.workgroup_size[1] = M2mLocalY; b->shader->info.workgroup_size[2] = 1;
+    Gen g{b, M2mClass{"convert", 1, 4}, 4, 1};
+    nir_def *wg = nir_load_workgroup_id(b), *li = nir_load_local_invocation_id(b);
+    nir_def *gx = nir_iadd(b, nir_imul_imm(b, nir_channel(b, wg, 0), M2mLocalX), nir_channel(b, li, 0));
+    nir_def *gy = nir_iadd(b, nir_imul_imm(b, nir_channel(b, wg, 1), M2mLocalY), nir_channel(b, li, 1));
+    nir_push_if(b, nir_iand(b, nir_ult(b, gx, g.u(M2mGridW)), nir_ult(b, gy, g.u(M2mDstH))));
+    nir_def *dstOff = nir_iadd(b, nir_iadd(b, nir_imul(b, nir_iadd(b, gy, g.u(M2mDstY)), g.u(M2mDstStride)), g.u(M2mDstWordOff)), nir_ishl_imm(b, gx, 2));
+    nir_def *how = g.u(M2mConvert), *flags = g.u(M2mFlags), *swap = nir_test_mask(b, flags, M2mFlagSwap);
+    nir_def *srcBytes = nir_iand_imm(b, how, 15), *comps = nir_iand_imm(b, nir_ushr_imm(b, how, 4), 15), *dstBytes = nir_iand_imm(b, nir_ushr_imm(b, how, 8), 15);
+    /* Samples of a word: 4 of 8 bit or 2 of 16; the sample's number in the row gives its element and its place in it (1 or 2 samples an element). */
+    nir_def *perWord = nir_bcsel(b, nir_ieq_imm(b, dstBytes, 1), g.i(4), g.i(2));
+    nir_def *pair = nir_iadd_imm(b, comps, -1), *first = nir_isub(b, nir_imul(b, gx, perWord), nir_ishl(b, g.u(M2mFirstSkip), pair));
+    nir_def *bits = nir_ishl_imm(b, dstBytes, 3), *srcBits = nir_ishl_imm(b, srcBytes, 3);
+    nir_def *full = nir_bcsel(b, nir_ieq_imm(b, dstBytes, 1), g.i(0xff), g.i(0xffff)), *lsb = g.u(M2mLowBits), *limit = nir_ushr(b, full, lsb);
+    nir_def *across = nir_ishl(b, g.u(M2mDstW), pair), *word = g.i(0), *mask = g.i(0);
+    for (unsigned n = 0; n < 4; ++n) {
+        nir_def *s = nir_iadd_imm(b, first, n), *in = nir_iand(b, nir_ult(b, g.i(int(n)), perWord), nir_ult(b, s, across));
+        nir_def *c = nir_imax(b, nir_imin(b, s, nir_iadd_imm(b, across, -1)), g.i(0));
+        nir_def *X = nir_ushr(b, c, pair), *part = nir_iand(b, c, pair);
+        nir_def *un = nir_bcsel(b, swap, gy, X), *vn = nir_bcsel(b, swap, X, gy);
+        nir_def *sx = nir_iadd(b, g.u(M2mOffX), nir_bcsel(b, nir_test_mask(b, flags, M2mFlagReverseX), nir_ineg(b, un), un));
+        nir_def *sy = nir_iadd(b, g.u(M2mOffY), nir_bcsel(b, nir_test_mask(b, flags, M2mFlagReverseY), nir_ineg(b, vn), vn));
+        nir_def *byte = nir_iadd(b, nir_imul(b, sy, g.u(M2mSrcStride)), nir_imul(b, nir_iadd(b, nir_ishl(b, sx, pair), part), srcBytes));
+        nir_def *w = nir_ushr(b, g.load(M2mSrcBase, nir_iand_imm(b, byte, ~3u), 1), nir_ishl_imm(b, nir_iand_imm(b, byte, 3), 3));
+        w = nir_iand(b, w, nir_iadd_imm(b, nir_ishl(b, g.i(1), srcBits), -1));
+        nir_def *q = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fadd(b, nir_fmul(b, nir_u2f32(b, w), g.u(M2mGain)), g.u(M2mBias)), 0.5)));
+        q = nir_ishl(b, nir_imax(b, nir_imin(b, q, limit), g.i(0)), lsb);
+        nir_def *at = nir_iand_imm(b, nir_imul_imm(b, bits, n), 31);
+        word = nir_ior(b, word, nir_bcsel(b, in, nir_ishl(b, q, at), g.i(0)));
+        mask = nir_ior(b, mask, nir_bcsel(b, in, nir_ishl(b, full, at), g.i(0)));
+    }
+    nir_push_if(b, nir_ine_imm(b, mask, -1));
+    nir_def *kept = nir_ior(b, word, nir_iand(b, g.load(M2mDstBase, dstOff, 1), nir_inot(b, mask)));
+    nir_push_else(b, NULL); nir_pop_if(b, NULL);
+    word = nir_if_phi(b, kept, word);
+    nir_store_global(b, word, g.addr(M2mDstBase, dstOff), .align_mul = 4, .write_mask = 1);
+    nir_pop_if(b, NULL);
+    return b->shader;
+}
 /* Shader n of m2m_shaders. */
 static nir_shader *m2m_build_any(const nir_shader_compiler_options *o, unsigned n)
 {
-    return n < M2mFilterShaders ? m2m_build(o, kClasses[n]) : m2m_build_copy(o, 1u << (n - M2mFilterShaders));
+    return n < M2mFilterShaders ? m2m_build(o, kClasses[n]) : n < M2mConvertShader ? m2m_build_copy(o, 1u << (n - M2mFilterShaders)) : m2m_build_convert(o);
 }
