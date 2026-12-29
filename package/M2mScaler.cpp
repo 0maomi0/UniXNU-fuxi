@@ -13,12 +13,14 @@
  *
  * GPU: one connection of the kernel's own (native_adreno_open_service_client) with its own address space and queue range. Every submission
  * goes through the driver's one submission path with the processes', under its lock, with its fences, preemption and recovery. The
- * connection exists from the first transform to the close of the last client, and one thread owns it.
+ * connection exists from the first transform to the close of the last client (with m2m-linger=1 until 5 s after its last use), and one
+ * thread owns it.
  *
  * Counters: M2m* properties (ioreg -p AppleM2ScalerCSCDriver), brought up to date by the transforms, at most twice a second.
  *
  * Boot arguments: m2m=0 (default) publishes nothing; m2m=1 publishes the service to cameracaptured; m2m=2 to every process. m2m-vt=1 also
- * lets VideoToolbox register the scaler for its pixel transfers (see refusesVideoToolbox). */
+ * lets VideoToolbox register the scaler for its pixel transfers (see refusesVideoToolbox). Off unless set to 1:
+ *   m2m-linger     keep the GPU connection for 5 s after the last client: VideoToolbox opens a client per frame */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -99,10 +101,10 @@ constexpr uint64_t kHints = 0x100 /* OptOutBlitClip */ | 0x200 /* LockInScaler *
 constexpr const char *kDictKey = "IOSurfaceAcceleratorCapabilitiesDict";
 constexpr uint32_t kCodeStride = 0x4000, kCoefAt = M2mShaderCount * kCodeStride, kCmdAt = kCoefAt + 0x2000, kBoBytes = kCoefAt + 0x8000, kStampAt = kBoBytes - 64, kFilters = 8, kKinds = 24, kWindow = 256;
 constexpr uint64_t kSlotBytes = 0x10000000ull;       /* one imported surface's address range */
-constexpr uint64_t kWaitNs = 1000000000ull;
+constexpr uint64_t kWaitNs = 1000000000ull, kLingerNs = 5000000000ull;
 constexpr uint32_t kPluginPriorityNormal = 1, kWritersMs = 500;
 
-unsigned gMode, gVideoToolbox;
+unsigned gMode, gVideoToolbox, gLinger;
 const OSMetaClass *gServiceMeta, *gClientMeta;
 
 struct Filter {uint32_t v, h, used; uint32_t c[M2mFilterWords];};
@@ -123,6 +125,12 @@ uint32_t microseconds(uint64_t from, uint64_t to)
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(to - from, &ns);
     return uint32_t(ns / 1000);
+}
+bool passed(uint64_t since, uint64_t ns)
+{
+    uint64_t spent = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - since, &spent);
+    return spent >= ns;
 }
 /* Microseconds since *mark, which moves to now. */
 uint32_t lap(uint64_t *mark)
@@ -501,9 +509,19 @@ IOReturn FuxiM2mScaler::submit(Request &r)
 void FuxiM2mScaler::work()
 {
     thread_set_thread_name(current_thread(), "m2m-scaler");
+    uint64_t usedAt = 0;
     for (;;) {
         IOLockLock(lock_);
-        while (!request_ && !idle_) IOLockSleep(lock_, &request_, THREAD_UNINT);
+        const bool keep = idle_ && gLinger && !passed(usedAt, kLingerNs);
+        if (!request_ && (!idle_ || keep)) {
+            if (keep) {
+                uint64_t deadline = 0;
+                clock_interval_to_deadline(500, 1000000, &deadline);
+                (void)IOLockSleepDeadline(lock_, &request_, deadline, THREAD_UNINT);
+            } else IOLockSleep(lock_, &request_, THREAD_UNINT);
+            IOLockUnlock(lock_);
+            continue;
+        }
         Request *r = request_;
         request_ = nullptr;
         const bool closing = !r && idle_;
@@ -511,6 +529,7 @@ void FuxiM2mScaler::work()
         IOLockUnlock(lock_);
         if (closing) {gpu_.close(); continue;}
         r->status = perform(*r);
+        usedAt = mach_absolute_time();
         IOLockLock(lock_);
         r->done = true;
         IOLockWakeup(lock_, r, true);
@@ -793,6 +812,7 @@ void fuxi_m2m_probe(void)
 {
     PE_parse_boot_argn("m2m", &gMode, sizeof gMode);
     PE_parse_boot_argn("m2m-vt", &gVideoToolbox, sizeof gVideoToolbox);
+    PE_parse_boot_argn("m2m-linger", &gLinger, sizeof gLinger);
     if (gMode != 1 && gMode != 2) return;
     const OSSymbol *name = OSSymbol::withCString("AppleM2ScalerCSCDriver");
     const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
@@ -808,5 +828,5 @@ void fuxi_m2m_probe(void)
     if (registered) {IOLog("[m2m] class registration failed 0x%x\n", registered); return;}
     FuxiM2mScaler *scaler = new FuxiM2mScaler;
     const bool ok = scaler && scaler->init() && scaler->publish();
-    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox);
+    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger);
 }
