@@ -499,6 +499,9 @@ OSDictionary *FuxiM2mScaler::capabilities()
         {"IOSurfaceAcceleratorFormatIn2Planes42010", 1}, {"IOSurfaceAcceleratorFormatOut2Planes42010", 1},
         {"IOSurfaceAcceleratorFormatIn2Planes42210", 1}, {"IOSurfaceAcceleratorFormatOut2Planes42210", 1},
         {"IOSurfaceAcceleratorFormatIn2Planes44410", 1}, {"IOSurfaceAcceleratorFormatOut2Planes44410", 1},
+        {"IOSurfaceAcceleratorFormatIn2PlanesPacked42010", 1}, {"IOSurfaceAcceleratorFormatOut2PlanesPacked42010", 1},
+        {"IOSurfaceAcceleratorFormatIn2PlanesPacked42210", 1}, {"IOSurfaceAcceleratorFormatOut2PlanesPacked42210", 1},
+        {"IOSurfaceAcceleratorFormatIn2PlanesPacked44410", 1}, {"IOSurfaceAcceleratorFormatOut2PlanesPacked44410", 1},
         {"IOSurfaceAcceleratorFormatInLumaOnlyL008", 1}, {"IOSurfaceAcceleratorFormatOutLumaOnlyL008", 1},
         {"IOSurfaceAcceleratorFormatInLumaOnlyL016", 1}, {"IOSurfaceAcceleratorFormatOutLumaOnlyL016", 1},
     };
@@ -646,8 +649,7 @@ bool FuxiM2mScaler::describe(OSObject *surface, const M2mFormat &f, uint64_t byt
     for (uint32_t p = 0; p < f.planes; ++p) {
         const uint64_t offset = planar ? fuxi_surface_plane_offset(surface, p) : 0, stride = planar ? fuxi_surface_plane_stride(surface, p) : native_legacy_surface_stride(surface);
         const uint64_t pw = planar ? fuxi_surface_plane_width(surface, p) : w, ph = planar ? fuxi_surface_plane_height(surface, p) : h;
-        const uint64_t bpp = m2m_shaders[f.cls[p]].bytesPerElement;
-        if (!pw || !ph || pw > 16384 || ph > 16384 || pw * bpp > stride || stride > 0x40000 || ((offset | stride) & 3) || offset > bytes || stride * ph > bytes - offset) return false;
+        if (!pw || !ph || pw > 16384 || ph > 16384 || m2mRowBytes(f, p, uint32_t(pw)) > stride || stride > 0x40000 || ((offset | stride) & 3) || offset > bytes || stride * ph > bytes - offset) return false;
         out->plane[p] = {gpu + offset, uint32_t(stride), uint32_t(pw), uint32_t(ph)};
     }
     return true;
@@ -839,7 +841,7 @@ IOReturn FuxiM2mClient::transform(const Transform &t)
     IOReturn s = dst && (fill || src) ? kIOReturnSuccess : kIOReturnBadArgument;
     const uint32_t cc = dst ? native_legacy_surface_format(dst) : 0, sc = src ? native_legacy_surface_format(src) : cc;
     const M2mFormat *format = m2mFormat(cc), *from = m2mFormat(sc);
-    if (!s && (!format || !from || (sc != cc && !gConvert))) s = kIOReturnUnsupported;
+    if (!s && (!format || !from || (!m2mSameSamples(*format, *from) && !gConvert))) s = kIOReturnUnsupported;
     if (!s && src && gConvert && !sameColours(colourOf(src), colourOf(dst))) s = kIOReturnUnsupported;
     Request r{&t, format, from, src, dst, nullptr, kIOReturnSuccess, {}, false};
     uint32_t *filter = nullptr;

@@ -18,28 +18,41 @@
 #include "M2mFilter.h"
 
 enum {M2mVTaps = 9, M2mHTaps = 15, M2mPhases = 32, M2mFilterWords = 2 * M2mPhases * (M2mVTaps + M2mHTaps)};
-enum {M2mClassR8, M2mClassRG8, M2mClassR16, M2mClassRG16, M2mClassRGBA8};
-struct M2mFormat {uint32_t fourcc; uint8_t planes, cls[2], lowBits, subX, subY; bool video;};   /* video: luma 16..235, chroma 16..240 of 8 bit */
+enum {M2mClassR8, M2mClassRG8, M2mClassR16, M2mClassRG16, M2mClassRGBA8, M2mClassP10Y, M2mClassP10C};
+struct M2mFormat {uint32_t fourcc; uint8_t planes, cls[2], lowBits, subX, subY; bool video, packed;};   /* video: luma 16..235, chroma 16..240 of 8 bit; packed: three 10 bit samples in a word */
 static constexpr uint32_t m2mCC(const char (&s)[5]) {return uint32_t(uint8_t(s[0])) << 24 | uint32_t(uint8_t(s[1])) << 16 | uint32_t(uint8_t(s[2])) << 8 | uint8_t(s[3]);}
 static inline const M2mFormat *m2mFormat(uint32_t fourcc)
 {
     M2M_RO static const M2mFormat table[] = {
-        {m2mCC("420f"), 2, {M2mClassR8, M2mClassRG8}, 0, 2, 2, false}, {m2mCC("420v"), 2, {M2mClassR8, M2mClassRG8}, 0, 2, 2, true},
-        {m2mCC("422f"), 2, {M2mClassR8, M2mClassRG8}, 0, 2, 1, false}, {m2mCC("422v"), 2, {M2mClassR8, M2mClassRG8}, 0, 2, 1, true},
-        {m2mCC("444f"), 2, {M2mClassR8, M2mClassRG8}, 0, 1, 1, false}, {m2mCC("444v"), 2, {M2mClassR8, M2mClassRG8}, 0, 1, 1, true},
-        {m2mCC("xf20"), 2, {M2mClassR16, M2mClassRG16}, 6, 2, 2, false}, {m2mCC("x420"), 2, {M2mClassR16, M2mClassRG16}, 6, 2, 2, true},
-        {m2mCC("xf22"), 2, {M2mClassR16, M2mClassRG16}, 6, 2, 1, false}, {m2mCC("x422"), 2, {M2mClassR16, M2mClassRG16}, 6, 2, 1, true},
-        {m2mCC("xf44"), 2, {M2mClassR16, M2mClassRG16}, 6, 1, 1, false}, {m2mCC("x444"), 2, {M2mClassR16, M2mClassRG16}, 6, 1, 1, true},
-        {m2mCC("L008"), 1, {M2mClassR8, 0}, 0, 1, 1, false}, {m2mCC("L016"), 1, {M2mClassR16, 0}, 0, 1, 1, false},
-        {m2mCC("BGRA"), 1, {M2mClassRGBA8, 0}, 0, 1, 1, false},
+        {m2mCC("420f"), 2, {M2mClassR8, M2mClassRG8}, 0, 2, 2, false, false}, {m2mCC("420v"), 2, {M2mClassR8, M2mClassRG8}, 0, 2, 2, true, false},
+        {m2mCC("422f"), 2, {M2mClassR8, M2mClassRG8}, 0, 2, 1, false, false}, {m2mCC("422v"), 2, {M2mClassR8, M2mClassRG8}, 0, 2, 1, true, false},
+        {m2mCC("444f"), 2, {M2mClassR8, M2mClassRG8}, 0, 1, 1, false, false}, {m2mCC("444v"), 2, {M2mClassR8, M2mClassRG8}, 0, 1, 1, true, false},
+        {m2mCC("xf20"), 2, {M2mClassR16, M2mClassRG16}, 6, 2, 2, false, false}, {m2mCC("x420"), 2, {M2mClassR16, M2mClassRG16}, 6, 2, 2, true, false},
+        {m2mCC("xf22"), 2, {M2mClassR16, M2mClassRG16}, 6, 2, 1, false, false}, {m2mCC("x422"), 2, {M2mClassR16, M2mClassRG16}, 6, 2, 1, true, false},
+        {m2mCC("xf44"), 2, {M2mClassR16, M2mClassRG16}, 6, 1, 1, false, false}, {m2mCC("x444"), 2, {M2mClassR16, M2mClassRG16}, 6, 1, 1, true, false},
+        {m2mCC("L008"), 1, {M2mClassR8, 0}, 0, 1, 1, false, false}, {m2mCC("L016"), 1, {M2mClassR16, 0}, 0, 1, 1, false, false},
+        {m2mCC("BGRA"), 1, {M2mClassRGBA8, 0}, 0, 1, 1, false, false},
+        {m2mCC("pf20"), 2, {M2mClassP10Y, M2mClassP10C}, 6, 2, 2, false, true}, {m2mCC("p420"), 2, {M2mClassP10Y, M2mClassP10C}, 6, 2, 2, true, true},
+        {m2mCC("pf22"), 2, {M2mClassP10Y, M2mClassP10C}, 6, 2, 1, false, true}, {m2mCC("p422"), 2, {M2mClassP10Y, M2mClassP10C}, 6, 2, 1, true, true},
+        {m2mCC("pf44"), 2, {M2mClassP10Y, M2mClassP10C}, 6, 1, 1, false, true}, {m2mCC("p444"), 2, {M2mClassP10Y, M2mClassP10C}, 6, 1, 1, true, true},
     };
     for (const M2mFormat &f : table) if (f.fourcc == fourcc) return &f;
     return nullptr;
 }
+/* Bytes a row of `width` elements fills. */
+static inline uint32_t m2mRowBytes(const M2mFormat &f, unsigned plane, uint32_t width)
+{
+    return f.packed ? (width * (plane ? 2 : 1) + 2) / 3 * 4 : width * m2m_shaders[f.cls[plane]].bytesPerElement;
+}
+/* Whether two formats hold the same samples: 10 bit, one range and one subsampling, in 16 bits each or three in a word. */
+static inline bool m2mSameSamples(const M2mFormat &a, const M2mFormat &b)
+{
+    return &a == &b || (a.planes == 2 && b.planes == 2 && a.lowBits && b.lowBits && a.video == b.video && a.subX == b.subX && a.subY == b.subY);
+}
 struct M2mPlane {uint64_t gpu; uint32_t stride, width, height;};   /* width and height in elements */
 struct M2mSurface {uint32_t width, height; M2mPlane plane[2];};
 struct M2mJob {
-    const M2mFormat *format, *from;  /* of the destination and of the source: the same planes, with other sample sizes or ranges */
+    const M2mFormat *format, *from;  /* of the destination and of the source: the same planes, with other sample sizes, packing or ranges */
     M2mSurface src, dst;
     uint64_t sx, sy, sw, sh;         /* source rectangle, 16.16 */
     uint32_t dx, dy, dw, dh;
@@ -98,7 +111,7 @@ static inline void m2mReverse(int32_t *first, uint32_t count, int16_t (*rows)[M2
     *first = -(*first + int32_t(count) - 1);
     for (uint32_t r = 0; r < M2mTableRows; ++r) for (uint32_t a = 0, b = count - 1; a < b; ++a, --b) {const int16_t t = rows[r][a]; rows[r][a] = rows[r][b]; rows[r][b] = t;}
 }
-struct M2mAxis {uint32_t step, clamp0, clamp1, taps; int32_t off, first; bool half;};
+struct M2mAxis {uint32_t step, clamp0, clamp1, taps; int32_t first; int64_t off; bool half;};      /* step, off: 20 fraction bits */
 /* Drops the leading and trailing taps that are zero in every phase the axis uses. */
 static inline void m2mTrim(M2mBank *b, uint32_t phases)
 {
@@ -112,16 +125,16 @@ static inline void m2mTrim(M2mBank *b, uint32_t phases)
  * limit: elements of the source plane on this axis. */
 static inline bool m2mAxis(uint32_t n, uint64_t off, uint64_t len, uint32_t sub, uint32_t limit, M2mAxis *a)
 {
-    const uint64_t step = (len << 8) / n;                    /* 8.24 */
+    const uint64_t step = (len << 4) / n;                    /* the scaler keeps 20 fraction bits */
     const bool reduce = len > uint64_t(n) << 16;
     a->half = sub == 2 && len != uint64_t(n) << 16;
     const uint64_t s = a->half ? step * 2 : step;
-    if (!s || s >> 32) return false;
+    if (!s || s >> 24) return false;
     a->step = uint32_t(s);
-    int64_t at = int64_t(off);
-    if (sub == 2) at = a->half ? int64_t(off & ~uint64_t(0x1ffff)) + int64_t(off & 0xffff) / 2 : at / 2;
-    if (!reduce) at += (int64_t(step >> 8) - 65536) / (sub == 2 ? 4 : 2);
-    a->off = int32_t(at);
+    int64_t at = int64_t(off) << 4;
+    if (sub == 2) at = a->half ? (int64_t(off & ~uint64_t(0x1ffff)) << 4) + int64_t(off & 0xffff) * 8 : at / 2;
+    if (!reduce) at += (int64_t(step) - 1048576) >> (sub == 2 ? 2 : 1);
+    a->off = at;
     const uint32_t first = uint32_t(off >> 16), last = first + uint32_t((len + 65535) >> 16);   /* luma elements, end exclusive */
     a->clamp0 = first / sub;
     a->clamp1 = (last + sub - 1) / sub - 1;
@@ -132,7 +145,7 @@ static inline bool m2mAxis(uint32_t n, uint64_t off, uint64_t len, uint32_t sub,
 /* The axis's coefficient rows. A whole step keeps every output element in one phase, and only that phase's taps count. */
 static inline bool m2mTaps(M2mAxis *a, M2mBank *bank, int16_t (*rows)[M2mTableTaps])
 {
-    m2mTrim(bank, a->step & 0xffffff ? ~0u : 1u << (((int64_t(a->off) + 1024) >> 11) & 31));
+    m2mTrim(bank, a->step & 0xfffff ? ~0u : 1u << (((a->off + 16384) >> 15) & 31));
     if (a->half) m2mHalfBank(*bank, &a->first, &a->taps, rows);
     else {
         a->first = bank->first; a->taps = bank->count;
@@ -189,9 +202,14 @@ static inline bool m2mPlan(const M2mJob &j, unsigned plane, M2mBank bank[2], int
     k[M2mGridW] = (k[M2mFirstSkip] + w + perWord - 1) / perWord;
     k[M2mLowBits] = f.lowBits;
     k[M2mGain] = 0x3f800000u;
+    if (f.packed) {
+        const uint32_t comps = plane ? 2 : 1, first = x0 * comps;
+        k[M2mDstWordOff] = first / 3 * 4; k[M2mFirstSkip] = first % 3; k[M2mGridW] = (first % 3 + w * comps + 2) / 3;
+    }
     if (j.fill) {
         uint32_t v = 0;
         if (f.cls[plane] == M2mClassRGBA8) v = (j.fillValue[3] & 255u) | (j.fillValue[2] & 255u) << 8 | (j.fillValue[1] & 255u) << 16 | (j.fillValue[0] & 255u) << 24;
+        else if (f.packed) v = plane ? (j.fillValue[2] & 1023u) | (j.fillValue[3] & 1023u) << 10 : j.fillValue[1] & 1023u;
         else {
             const uint32_t bits = 8 * sh.bytesPerComponent, mask = (1u << bits) - 1, comps = bpp / sh.bytesPerComponent;
             uint32_t e = 0;
@@ -202,17 +220,18 @@ static inline bool m2mPlan(const M2mJob &j, unsigned plane, M2mBank bank[2], int
         return true;
     }
     if ((s.gpu & 3) || (s.stride & 3)) return false;
-    const bool rot = j.transform & 4, levels = j.from->video != f.video, sizes = j.from->cls[plane] != f.cls[plane];
+    const bool rot = j.transform & 4, levels = j.from->video != f.video, packed = f.packed || j.from->packed;
+    const bool sizes = m2m_shaders[j.from->cls[plane]].bytesPerComponent != sh.bytesPerComponent;
     M2mAxis ax{}, ay{};
     if (!m2mAxis(rot ? j.dh : j.dw, j.sx, j.sw, subX, s.width, &ax) || !m2mAxis(rot ? j.dw : j.dh, j.sy, j.sh, subY, s.height, &ay)) return false;
     k[M2mSrcBase] = uint32_t(s.gpu); k[M2mSrcBase + 1] = uint32_t(s.gpu >> 32); k[M2mSrcStride] = s.stride;
     /* Rotated clockwise, output rows follow the source's X axis and output columns its Y axis from the bottom; flips follow. */
     const bool backX = rot ? j.transform & 1 : j.transform & 2, backY = rot ? !(j.transform & 2) : j.transform & 1;
-    k[M2mFlags] = (backX ? M2mFlagReverseX : 0) | (backY ? M2mFlagReverseY : 0) | (rot ? M2mFlagSwap : 0);
+    k[M2mFlags] = (backX ? M2mFlagReverseX : 0) | (backY ? M2mFlagReverseY : 0) | (rot ? M2mFlagSwap : 0) | (j.from->packed ? M2mFlagPackedSrc : 0);
     /* The same size from a whole source element, without a filter of the client's: the samples as they are. */
     const uint32_t nx = rot ? h : w, ny = rot ? w : h;
-    if (!j.filter && ax.step == 1u << 24 && ay.step == 1u << 24 && !((ax.off | ay.off) & 0xffff) && ax.off >= 0 && ay.off >= 0 &&
-        uint32_t(ax.off >> 16) == ax.clamp0 && uint32_t(ay.off >> 16) == ay.clamp0 && ax.clamp1 - ax.clamp0 + 1 >= nx && ay.clamp1 - ay.clamp0 + 1 >= ny) {
+    if (!j.filter && !packed && ax.step == 1u << 20 && ay.step == 1u << 20 && !((ax.off | ay.off) & 0xfffff) && ax.off >= 0 && ay.off >= 0 &&
+        uint32_t(ax.off >> 20) == ax.clamp0 && uint32_t(ay.off >> 20) == ay.clamp0 && ax.clamp1 - ax.clamp0 + 1 >= nx && ay.clamp1 - ay.clamp0 + 1 >= ny) {
         k[M2mOffX] = backX ? ax.clamp1 : ax.clamp0; k[M2mOffY] = backY ? ay.clamp1 : ay.clamp0;
         if (levels || sizes) {
             *shader = M2mConvertShader;
@@ -232,7 +251,8 @@ static inline bool m2mPlan(const M2mJob &j, unsigned plane, M2mBank bank[2], int
     if (backX) m2mReverse(&ax.first, ax.taps, table);
     if (backY) m2mReverse(&ay.first, ay.taps, table + M2mTableRows);
     k[M2mFlags] |= (ax.half ? M2mFlagHalfX : 0) | (ay.half ? M2mFlagHalfY : 0);
-    k[M2mStepX] = ax.step; k[M2mStepY] = ay.step; k[M2mOffX] = uint32_t(ax.off); k[M2mOffY] = uint32_t(ay.off);
+    k[M2mStepX] = ax.step; k[M2mStepY] = ay.step; k[M2mOffX] = uint32_t((ax.off + 16384) >> 15); k[M2mOffY] = uint32_t((ay.off + 16384) >> 15);
+    k[M2mFillWord] = uint32_t((ax.off + 16384) & 0x7fff) | uint32_t((ay.off + 16384) & 0x7fff) << 16;
     k[M2mClampX0] = ax.clamp0; k[M2mClampX1] = ax.clamp1; k[M2mClampY0] = ay.clamp0; k[M2mClampY1] = ay.clamp1;
     k[M2mFirstTapX] = uint32_t(ax.first); k[M2mTapsX] = ax.taps; k[M2mFirstTapY] = uint32_t(ay.first); k[M2mTapsY] = ay.taps;
     k[M2mCoefBase] = uint32_t(coef); k[M2mCoefBase + 1] = uint32_t(coef >> 32);
