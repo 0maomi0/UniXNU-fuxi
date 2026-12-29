@@ -21,7 +21,8 @@
  * Boot arguments: m2m=0 (default) publishes nothing; m2m=1 publishes the service to cameracaptured; m2m=2 to every process. m2m-vt=1 also
  * lets VideoToolbox register the scaler for its pixel transfers (see refusesVideoToolbox). Off unless set to 1:
  *   m2m-linger     keep the GPU connection for 5 s after the last client: VideoToolbox opens a client per frame
- *   m2m-cache      keep imported surfaces wired and mapped until idle for 1 s */
+ *   m2m-cache      keep imported surfaces wired and mapped until idle for 1 s
+ *   m2m-fence      wait for another client's writes by their fence instead of polling */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -61,6 +62,7 @@ uint64_t fuxi_surface_plane_height(OSObject *surface, uint32_t plane);
 IOReturn native_adreno_open_service_client(IOUserClient **handler) __attribute__((weak_import));
 IOReturn native_adreno_service_import(IOUserClient *client, IOMemoryDescriptor *descriptor, uint64_t *handle) __attribute__((weak_import));
 IOReturn native_adreno_service_wait_writers(uint64_t first_pa, uint32_t timeout_ms) __attribute__((weak_import));
+IOReturn native_adreno_service_writer_fence(IOUserClient *client, const uint64_t *first_pa, unsigned count, uint64_t *fence) __attribute__((weak_import));
 /* The GPU's frequency governor (GpuPowerProbe.cpp): [1] is the level it runs at. */
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 void fuxi_m2m_probe(void);
@@ -105,7 +107,7 @@ constexpr uint64_t kSlotBytes = 0x10000000ull;       /* one imported surface's a
 constexpr uint64_t kWaitNs = 1000000000ull, kLingerNs = 5000000000ull, kIdleNs = 1000000000ull, kCacheBytes = 0x10000000ull;
 constexpr uint32_t kPluginPriorityNormal = 1, kWritersMs = 500;
 
-unsigned gMode, gVideoToolbox, gLinger, gCache;
+unsigned gMode, gVideoToolbox, gLinger, gCache, gFence;
 const OSMetaClass *gServiceMeta, *gClientMeta;
 
 struct Filter {uint32_t v, h, used; uint32_t c[M2mFilterWords];};
@@ -219,7 +221,7 @@ public:
         /* What another client's GPU work still writes is not there to be read, and must not land on top of this result. */
         const uint64_t first = s ? 0 : firstPage(memory);
         uint64_t mark = mach_absolute_time();
-        if (!s) s = first ? native_adreno_service_wait_writers(first, kWritersMs) : kIOReturnVMError;
+        if (!s) s = first ? waitWriters(first) : kIOReturnVMError;
         *writersUs += lap(&mark);
         if (s) (void)drop(out);
         return s;
@@ -242,6 +244,15 @@ public:
     }
 private:
     static uint64_t firstPage(IOMemoryDescriptor *memory) {IOByteCount run = 0; return memory->getPhysicalSegment(0, &run, kIOMemoryMapperNone) & ~4095ull;}
+    /* Polls both rings in steps of 1 ms; with m2m-fence=1 sleeps on the last writer of the other ring, this one keeping its order by itself. */
+    IOReturn waitWriters(uint64_t first) {
+        if (!gFence || !native_adreno_service_writer_fence) return native_adreno_service_wait_writers(first, kWritersMs);
+        uint64_t fence = 0;
+        const IOReturn s = native_adreno_service_writer_fence(client_, &first, 1, &fence);
+        if (s || !fence) return s;
+        const NativeAdrenoAbiWaitFence wait{fence, uint64_t(kWritersMs) * 1000000};
+        return call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, nullptr, 0);
+    }
     bool unmap(Import *in) {
         if (in->handle) {
             const NativeAdrenoAbiBoFree ask{in->handle};
@@ -881,6 +892,7 @@ void fuxi_m2m_probe(void)
     PE_parse_boot_argn("m2m-vt", &gVideoToolbox, sizeof gVideoToolbox);
     PE_parse_boot_argn("m2m-linger", &gLinger, sizeof gLinger);
     PE_parse_boot_argn("m2m-cache", &gCache, sizeof gCache);
+    PE_parse_boot_argn("m2m-fence", &gFence, sizeof gFence);
     if (gMode != 1 && gMode != 2) return;
     const OSSymbol *name = OSSymbol::withCString("AppleM2ScalerCSCDriver");
     const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
@@ -896,5 +908,5 @@ void fuxi_m2m_probe(void)
     if (registered) {IOLog("[m2m] class registration failed 0x%x\n", registered); return;}
     FuxiM2mScaler *scaler = new FuxiM2mScaler;
     const bool ok = scaler && scaler->init() && scaler->publish();
-    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u cache=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger, gCache);
+    IOLog("[m2m] service %s (m2m=%u m2m-vt=%u linger=%u cache=%u fence=%u)\n", ok ? "published" : "not published", gMode, gVideoToolbox, gLinger, gCache, gFence);
 }
