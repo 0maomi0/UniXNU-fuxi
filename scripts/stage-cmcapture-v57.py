@@ -138,6 +138,9 @@ ANE_FORMAT_BOOL_KEYS: frozenset[str] = frozenset({
     'DigitalFlashRawNightModeSupported',
     'StagePreviewRenderingSupported',
     'StudioAndContourPreviewRenderingSupported',
+    # A zero shutter lag photo uses still size frames the Apple ISP kept from before the shutter. The driver keeps none,
+    # and each photo waits 1.1 s for their metadata (BWMetadataTimeMachine) before it is taken without them.
+    'ZeroShutterLagSupported',
     'ZeroShutterLagWithDepthSupported',
     'ConfigureForDepthDataDelivery',
     # Apple M2M / SoftISP RAW demosaic (AppleM2ScalerCSC absent on SM8550; pure Titan 780 HW ISP YUV used)
