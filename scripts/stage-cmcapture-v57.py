@@ -40,6 +40,10 @@ switch-over rules and the sensor limits. Lens data are those of the Xiaomi 13 se
 (com.xiaomi.dcal.wu.bin and com.xiaomi.dcal.wt3.bin of its persist partition). The staged overlay then belongs to that
 phone. With --patch-session IN OUT only the AVCaptureSession.plist of an overlay is rewritten; the result goes to
 /private/var/ngpu/cmcapture-tele or cmcapture-v57 of the phone and never to the repository.
+
+--driver-calibration OUT writes the focal lengths and the positions of the rear lenses from the same files for the
+camera driver, which reads /private/var/ngpu/camera-calibration.bin when a client opens it. The same
+rule applies: the file belongs to one phone and never goes to the repository.
 """
 import argparse
 from collections import Counter
@@ -343,6 +347,66 @@ def calibrated_zoom_factors(directory: Path) -> dict[str, float]:
         if abs(factors[port] / nominal - 1.0) > 0.08:
             raise ValueError(f'{port}: calibration and lens data differ by more than 8 percent')
     return factors
+
+
+def _matmul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(len(b[0]))] for i in range(3)]
+
+
+def _transposed(a: list[list[float]]) -> list[list[float]]:
+    return [list(row) for row in zip(*a)]
+
+
+def _rotation_to(x: float, y: float) -> list[list[float]]:
+    """The smallest rotation that turns the axis (0, 0, 1) into the direction (x, y, 1)."""
+    n = (x * x + y * y + 1.0) ** 0.5
+    x, y, z = x / n, y / n, 1.0 / n
+    k = 1.0 / (1.0 + z)
+    return [[1.0 - k * x * x, -k * x * y, x], [-k * x * y, 1.0 - k * y * y, y], [-x, -y, z]]
+
+
+DRIVER_LENS_WIDTH_UM = {'wide': 8192 * 1.0, 'ultra': 4000 * 1.12, 'tele': 3648 * 1.0}  # width of the 4:3 readout
+DRIVER_CALIBRATION_MAGIC = 0x434C5846  # "FXLC"
+
+
+def driver_calibration(directory: Path) -> bytes:
+    """The calibration file of the camera driver (FuxiH16LensCalibration). The calibration of a pair holds fx, cx, fy, cy
+    of both cameras for images of 2000 x 1500 pixels and the position of the first camera in the second,
+    X2 = R X1 + T in mm. The driver gives iOS the position of every rear camera in the wide camera.
+
+    The factory solves the image centres together with the rotations, and one cannot be told from the other: the two files
+    put the centre of the same wide camera 100 of 1500 pixels apart. So every camera is described here with the centre of
+    its image, which is what the driver reports, and the rotation that sees the same scene."""
+    calibrated_zoom_factors(directory)  # image size and plausible focal lengths
+    pair = {}
+    for name in ('wu', 'wt3'):
+        plain = decode_calibration((directory / f'com.xiaomi.dcal.{name}.bin').read_bytes())
+        r = struct.unpack_from('<9d', plain, 0x2AD)
+        pair[name] = (struct.unpack_from('<4d', plain, 0xED), struct.unpack_from('<4d', plain, 0x115),
+                      [list(r[i:i + 3]) for i in (0, 3, 6)], struct.unpack_from('<3d', plain, 0x2F5))
+    wide, ultra, r_wu, t_wu = pair['wu']
+    tele, wide_t, r_wt, t_wt = pair['wt3']
+
+    def centred(k):
+        """Rotation from the camera with the centre of its image into the camera of the calibration."""
+        return _rotation_to((999.5 - k[1]) / k[0], (749.5 - k[3]) / k[2])
+
+    def to_wide(rotation, translation, wide_k, k):
+        back = _transposed(centred(wide_k))
+        turned = _matmul(back, [[v] for v in translation])
+        full = _matmul(_matmul(back, rotation), centred(k))
+        return [full[i] + turned[i] for i in range(3)]
+
+    inverse = _transposed(r_wu)
+    pose = {'wide': [[float(i == j) for j in range(4)] for i in range(3)],
+            'ultra': to_wide(inverse, [-row[0] for row in _matmul(inverse, [[v] for v in t_wu])], wide, ultra),
+            'tele': to_wide(r_wt, t_wt, wide_t, tele)}
+    body = b''
+    for name, k in (('wide', wide), ('ultra', ultra), ('tele', tele)):
+        body += struct.pack('<iI', round(k[0] / 2000.0 * DRIVER_LENS_WIDTH_UM[name] / 1000.0 * 65536.0), 0)
+        body += struct.pack('<12d', *(v for row in pose[name] for v in row))
+    checksum = sum(struct.unpack(f'<{len(body) // 4}I', body)) & 0xFFFFFFFF
+    return struct.pack('<4I', DRIVER_CALIBRATION_MAGIC, 1, len(body), checksum) + body
 
 
 def lens_magnification(ports: list[str], calibration: Path | None) -> dict[str, float]:
@@ -778,6 +842,8 @@ def main() -> None:
                         help='Directory with com.xiaomi.dcal.wu.bin and com.xiaomi.dcal.wt3.bin of the phone')
     parser.add_argument('--patch-session', type=Path, nargs=2, metavar=('IN', 'OUT'),
                         help='Write the AVCaptureSession.plist IN with the values of --camera-calibration to OUT')
+    parser.add_argument('--driver-calibration', type=Path, metavar='OUT',
+                        help='Write the values of --camera-calibration for the camera driver to OUT')
     parser.add_argument('--no-plutil', action='store_true', help='Serialize via Python plistlib binary')
     parser.add_argument('--self-test', action='store_true', help='Run built-in unit self-test and exit')
     args = parser.parse_args()
@@ -785,6 +851,14 @@ def main() -> None:
     if args.self_test:
         run_self_test()
         return
+
+    if args.driver_calibration:
+        if not args.camera_calibration:
+            parser.error('--driver-calibration needs --camera-calibration')
+        args.driver_calibration.write_bytes(driver_calibration(args.camera_calibration))
+        print(f'PASS: {args.driver_calibration}')
+        if not args.patch_session:
+            return
 
     if args.patch_session:
         if not args.camera_calibration:
