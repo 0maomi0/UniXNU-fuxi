@@ -15,6 +15,8 @@
  * goes through the driver's one submission path with the processes', under its lock, with its fences, preemption and recovery. The
  * connection exists from the first transform to the close of the last client, and one thread owns it.
  *
+ * Counters: M2m* properties (ioreg -p AppleM2ScalerCSCDriver), brought up to date by the transforms, at most twice a second.
+ *
  * Boot arguments: m2m=0 (default) publishes nothing; m2m=1 publishes the service to cameracaptured; m2m=2 to every process. m2m-vt=1 also
  * lets VideoToolbox register the scaler for its pixel transfers (see refusesVideoToolbox). */
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -56,6 +58,8 @@ uint64_t fuxi_surface_plane_height(OSObject *surface, uint32_t plane);
 IOReturn native_adreno_open_service_client(IOUserClient **handler) __attribute__((weak_import));
 IOReturn native_adreno_service_import(IOUserClient *client, IOMemoryDescriptor *descriptor, uint64_t *handle) __attribute__((weak_import));
 IOReturn native_adreno_service_wait_writers(uint64_t first_pa, uint32_t timeout_ms) __attribute__((weak_import));
+/* The GPU's frequency governor (GpuPowerProbe.cpp): [1] is the level it runs at. */
+extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 void fuxi_m2m_probe(void);
 }
 
@@ -93,7 +97,7 @@ constexpr uint64_t kHints = 0x100 /* OptOutBlitClip */ | 0x200 /* LockInScaler *
     0x80000000000000ull /* DefaultChromaDownsample */ | 0x200000000000000ull /* LegacyOddSizeYCbCrPixelExtension */;
 
 constexpr const char *kDictKey = "IOSurfaceAcceleratorCapabilitiesDict";
-constexpr uint32_t kCodeStride = 0x4000, kCoefAt = M2mShaderCount * kCodeStride, kCmdAt = kCoefAt + 0x2000, kBoBytes = kCoefAt + 0x8000, kFilters = 8;
+constexpr uint32_t kCodeStride = 0x4000, kCoefAt = M2mShaderCount * kCodeStride, kCmdAt = kCoefAt + 0x2000, kBoBytes = kCoefAt + 0x8000, kStampAt = kBoBytes - 64, kFilters = 8, kKinds = 24, kWindow = 256;
 constexpr uint64_t kSlotBytes = 0x10000000ull;       /* one imported surface's address range */
 constexpr uint64_t kWaitNs = 1000000000ull;
 constexpr uint32_t kPluginPriorityNormal = 1, kWritersMs = 500;
@@ -102,9 +106,31 @@ unsigned gMode, gVideoToolbox;
 const OSMetaClass *gServiceMeta, *gClientMeta;
 
 struct Filter {uint32_t v, h, used; uint32_t c[M2mFilterWords];};
-struct Request {const Transform *t; const M2mFormat *format; OSObject *src, *dst; const uint32_t *filter; IOReturn status; uint32_t us; bool done;};
+/* Where a request's time goes, in microseconds. Gpu is the part of Wait the shaders ran, by the GPU's counter; the rest of Wait is other work
+ * ahead on the ring and the way back to the thread. Queue is the wait for the service's thread. */
+enum Stage {Lookup, Queue, Connect, Import, Writers, Submit, Wait, Gpu_, Free, Total, OpenClient, Stages};
+constexpr const char *kStageNames[Stages] = {"lookup", "queue", "connect", "import", "writers", "submit", "wait", "gpu", "free", "total", "open"};
+struct Request {const Transform *t; const M2mFormat *format; OSObject *src, *dst; const uint32_t *filter; IOReturn status; uint32_t us[Stages]; bool done;};
+/* What the requests of one shape cost. */
+struct Kind {uint32_t format, sw, sh, dw, dh, flags, count, failures, maxUs; uint64_t us, gpuUs;};
+struct Window {uint32_t count, max[Stages]; uint64_t sum[Stages], mhz;};
 
+
+char letter(uint32_t fourcc, unsigned i) {const char v = char(fourcc >> (24 - 8 * i)); return v > 31 && v < 127 ? v : '.';}
 uint32_t distance(uint32_t a, uint32_t b) {return a > b ? a - b : b - a;}
+uint32_t microseconds(uint64_t from, uint64_t to)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(to - from, &ns);
+    return uint32_t(ns / 1000);
+}
+/* Microseconds since *mark, which moves to now. */
+uint32_t lap(uint64_t *mark)
+{
+    const uint64_t now = mach_absolute_time(), from = *mark;
+    *mark = now;
+    return microseconds(from, now);
+}
 
 /* The service's one GPU connection. Used only by the service's thread. */
 class Gpu {
@@ -169,7 +195,7 @@ public:
         dead = false;
     }
     struct Import {uint64_t handle, iova;};
-    IOReturn import(IOMemoryDescriptor *memory, bool write, Import *out) {
+    IOReturn import(IOMemoryDescriptor *memory, bool write, Import *out, uint32_t *writersUs) {
         *out = Import{};
         const uint64_t bytes = memory->getLength();
         if (!bytes || (bytes & 4095) || bytes > kSlotBytes) return kIOReturnUnsupported;
@@ -182,7 +208,9 @@ public:
         /* What another client's GPU work still writes is not there to be read, and must not land on top of this result. */
         IOByteCount run = 0;
         const uint64_t first = s ? 0 : memory->getPhysicalSegment(0, &run, kIOMemoryMapperNone);
+        uint64_t mark = mach_absolute_time();
         if (!s) s = first ? native_adreno_service_wait_writers(first & ~4095ull, kWritersMs) : kIOReturnVMError;
+        *writersUs += lap(&mark);
         if (s) (void)drop(out);
         return s;
     }
@@ -195,11 +223,21 @@ public:
         *in = Import{};
         return true;
     }
-    IOReturn run(M2mJob &j, const Import *src, const Import &dst) {
+    static size_t stamp(uint32_t *out, uint64_t at) {
+        const size_t n = sizeof m2m_stamp / 4;
+        memcpy(out, m2m_stamp, sizeof m2m_stamp);
+        out[n - 2] = uint32_t(at); out[n - 1] = uint32_t(at >> 32);
+        return n;
+    }
+    IOReturn run(M2mJob &j, const Import *src, const Import &dst, uint32_t us[Stages]) {
+        uint64_t mark = mach_absolute_time();
         size_t at = 0;
-        const size_t room = (kBoBytes - kCmdAt) / 4;
+        const size_t room = (kStampAt - kCmdAt - sizeof m2m_stamp) / 4;
+        volatile uint64_t *stamps = reinterpret_cast<volatile uint64_t *>(cpu_ + kStampAt);
+        stamps[0] = 0; stamps[1] = 0;
         uint32_t *cmd = reinterpret_cast<uint32_t *>(cpu_ + kCmdAt);
         memcpy(cmd, m2m_preamble, sizeof m2m_preamble); at = sizeof m2m_preamble / 4;
+        at += stamp(cmd + at, base_ + kStampAt);
         M2mBank *bank = IONewData(M2mBank, 2);
         IOReturn s = bank ? kIOReturnSuccess : kIOReturnNoMemory;
         for (unsigned p = 0; !s && p < j.format->planes; ++p) {
@@ -213,6 +251,7 @@ public:
         }
         if (bank) IODeleteData(bank, M2mBank, 2);
         if (s) return s;
+        at += stamp(cmd + at, base_ + kStampAt + 8);
         __asm__ volatile("dsb sy" ::: "memory");
         NativeAdrenoAbiSubmitScoped *submit = IONewZeroData(NativeAdrenoAbiSubmitScoped, 1);
         if (!submit) return kIOReturnNoMemory;
@@ -225,9 +264,14 @@ public:
         NativeAdrenoAbiSubmitReply reply{};
         s = call(NativeAdrenoMethodSubmit, submit, sizeof *submit, &reply, sizeof reply);
         IODeleteData(submit, NativeAdrenoAbiSubmitScoped, 1);
+        us[Submit] = lap(&mark);
         if (s) return s;
         const NativeAdrenoAbiWaitFence wait{reply.fence, kWaitNs};
-        return call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, nullptr, 0);
+        s = call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, nullptr, 0);
+        us[Wait] = lap(&mark);
+        const uint64_t from = stamps[0], to = stamps[1];
+        if (!s && from && to > from) us[Gpu_] = uint32_t((to - from) * 10 / 192);     /* 19.2 MHz */
+        return s;
     }
 };
 } // namespace
@@ -242,7 +286,11 @@ class FuxiM2mScaler : public IOService {
     bool idle_ = false;           /* the last client closed */
     thread_t reader_ = nullptr, opener_ = nullptr;   /* who last read the capabilities with no open just before, and who last opened */
     uint64_t readAt_ = 0, openAt_ = 0;
-    uint32_t transforms_ = 0, failures_ = 0, lastUs_ = 0, maxUs_ = 0, logged_ = 0;
+    IOLock *stats_ = nullptr;     /* the counters */
+    uint32_t transforms_ = 0, failures_ = 0, lastStatus_ = 0, opened_ = 0, unlisted_ = 0, peak_[Stages] = {};
+    uint64_t openSum_ = 0, shownAt_ = 0;
+    Window now_ = {}, last_ = {};
+    Kind kinds_[kKinds] = {};
     OSObject *root_ = nullptr;
     Gpu gpu_;
 
@@ -253,7 +301,8 @@ class FuxiM2mScaler : public IOService {
     OSObject *surfaceRoot();
     void noteRead() const;
     bool refusesVideoToolbox();
-    void count(IOReturn status, uint32_t us, const Transform &t, uint32_t format);
+    void count(const Request &r, IOReturn status, uint32_t from, uint32_t to);
+    void show();
     void clientClosed();
     OSDictionary *capabilities();
 public:
@@ -359,8 +408,9 @@ bool FuxiM2mScaler::publish()
 {
     gate_ = IOLockAlloc();
     lock_ = IOLockAlloc();
+    stats_ = IOLockAlloc();
     OSDictionary *caps = capabilities();
-    if (!gate_ || !lock_ || !caps) {OSSafeReleaseNULL(caps); return false;}
+    if (!gate_ || !lock_ || !stats_ || !caps) {OSSafeReleaseNULL(caps); return false;}
     setProperty(kDictKey, caps);
     caps->release();
     setName("AppleM2ScalerCSCDriver");
@@ -403,6 +453,7 @@ IOReturn FuxiM2mScaler::newUserClient(task_t task, void *security, UInt32 type, 
 {
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
+    uint64_t mark = mach_absolute_time();
     char name[20] = {};
     proc_selfname(name, sizeof name);
     if (type) return kIOReturnUnsupported;
@@ -418,7 +469,13 @@ IOReturn FuxiM2mScaler::newUserClient(task_t task, void *security, UInt32 type, 
     IOLockLock(lock_);
     ++clients_; idle_ = false;
     IOLockUnlock(lock_);
-    IOLog("[m2m] opened by %s\n", name);
+    const uint32_t us = lap(&mark);
+    IOLockLock(stats_);
+    const bool log = ++opened_ <= 8;
+    openSum_ += us;
+    if (us > peak_[OpenClient]) peak_[OpenClient] = us;
+    IOLockUnlock(stats_);
+    if (log) IOLog("[m2m] opened by %s\n", name);
     *handler = client;
     return kIOReturnSuccess;
 }
@@ -430,7 +487,9 @@ void FuxiM2mScaler::clientClosed()
 }
 IOReturn FuxiM2mScaler::submit(Request &r)
 {
+    uint64_t mark = mach_absolute_time();
     IOLockLock(gate_);
+    r.us[Queue] = lap(&mark);
     IOLockLock(lock_);
     request_ = &r;
     IOLockWakeup(lock_, &request_, false);
@@ -451,11 +510,7 @@ void FuxiM2mScaler::work()
         idle_ = r ? idle_ : false;
         IOLockUnlock(lock_);
         if (closing) {gpu_.close(); continue;}
-        const uint64_t began = mach_absolute_time();
         r->status = perform(*r);
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-        r->us = uint32_t(ns / 1000);
         IOLockLock(lock_);
         r->done = true;
         IOLockWakeup(lock_, r, true);
@@ -492,40 +547,97 @@ IOReturn FuxiM2mScaler::perform(Request &r)
     IOMemoryDescriptor *src = j.fill ? nullptr : native_legacy_surface_descriptor(r.src), *dst = native_legacy_surface_descriptor(r.dst);
     if ((!j.fill && !src) || !dst) return kIOReturnBadArgument;
     if ((src && !describe(r.src, *j.format, src->getLength(), 0, &j.src)) || !describe(r.dst, *j.format, dst->getLength(), 0, &j.dst) || !m2mCheck(j)) return kIOReturnUnsupported;
+    uint64_t mark = mach_absolute_time();
     IOReturn s = gpu_.open();
+    r.us[Connect] = lap(&mark);
     if (s) return s;
     Gpu::Import from{}, to{};
-    if (src) s = gpu_.import(src, false, &from);
-    if (!s) s = gpu_.import(dst, true, &to);
+    if (src) s = gpu_.import(src, false, &from, &r.us[Writers]);
+    if (!s) s = gpu_.import(dst, true, &to, &r.us[Writers]);
+    const uint32_t imported = lap(&mark);
+    r.us[Import] = imported > r.us[Writers] ? imported - r.us[Writers] : 0;
     if (!s) {
         for (unsigned p = 0; p < j.format->planes; ++p) {j.src.plane[p].gpu += from.iova; j.dst.plane[p].gpu += to.iova;}
-        s = gpu_.run(j, src ? &from : nullptr, to);
+        s = gpu_.run(j, src ? &from : nullptr, to, r.us);
     }
+    mark = mach_absolute_time();
     const bool toFreed = gpu_.drop(&to), fromFreed = gpu_.drop(&from), freed = toFreed && fromFreed;
+    r.us[Free] = lap(&mark);
     /* After a failure of the GPU's (a timeout, a lost address space) the connection starts over; its close waits for the work. A surface the GPU
      * may still write keeps its reference for good, which only happens once: the scaler is off from then on. */
     if (!freed || s == kIOReturnTimeout || s == kIOReturnNotReady || s == kIOReturnAborted) gpu_.close();
     if (gpu_.dead) {if (r.src) r.src->retain(); r.dst->retain();}
     return s;
 }
-void FuxiM2mScaler::count(IOReturn status, uint32_t us, const Transform &t, uint32_t format)
+void FuxiM2mScaler::count(const Request &r, IOReturn status, uint32_t from, uint32_t to)
 {
-    IOLockLock(lock_);
-    ++(status ? failures_ : transforms_);
-    lastUs_ = us;
-    if (us > maxUs_) maxUs_ = us;
-    const uint32_t done = transforms_, failed = failures_, longest = maxUs_;
-    const bool log = status ? logged_ < 256 : done <= 32;
-    if (log) ++logged_;
-    IOLockUnlock(lock_);
-    setProperty("M2mTransforms", done, 32);
-    setProperty("M2mFailures", failed, 32);
-    setProperty("M2mLastStatus", uint32_t(status), 32);
-    setProperty("M2mLastMicroseconds", us, 32);
-    setProperty("M2mMaxMicroseconds", longest, 32);
-    if (log) IOLog("[m2m] %c%c%c%c %u.%ux%u.%u @%u,%u -> %ux%u @%u,%u flags 0x%llx: 0x%x, %u us\n", char(format >> 24), char(format >> 16), char(format >> 8), char(format),
-                   uint32_t(t.sw >> 16), uint32_t(t.sw & 0xffff), uint32_t(t.sh >> 16), uint32_t(t.sh & 0xffff), uint32_t(t.sx >> 16), uint32_t(t.sy >> 16),
-                   t.dw, t.dh, t.dx, t.dy, t.flags, uint32_t(status), us);
+    static constexpr uint16_t mhz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};    /* the governor's levels (GpuDcvsPolicy.h) */
+    const Transform &t = *r.t;
+    const uint32_t level = &native_gpu_dcvs ? native_gpu_dcvs[1] : 0, us = r.us[Total];
+    const uint32_t shape[6] = {to, uint32_t(t.sw >> 16), uint32_t(t.sh >> 16), t.dw, t.dh, uint32_t(t.flags & (kTransformBits | kCustomFilter)) | (t.flags & kWriteOnly ? 0x100u : 0u)};
+    const uint64_t now = mach_absolute_time();
+    IOLockLock(stats_);
+    const uint32_t done = ++(status ? failures_ : transforms_);
+    lastStatus_ = uint32_t(status);
+    if (!status) {
+        ++now_.count;
+        now_.mhz += level < 9 ? mhz[level] : 0;
+        for (unsigned i = 0; i < OpenClient; ++i) {
+            now_.sum[i] += r.us[i];
+            if (r.us[i] > now_.max[i]) now_.max[i] = r.us[i];
+            if (r.us[i] > peak_[i]) peak_[i] = r.us[i];
+        }
+        if (now_.count == kWindow) {last_ = now_; now_ = Window{};}
+    }
+    Kind *k = nullptr;
+    for (Kind &i : kinds_) if (!(i.count | i.failures) || !memcmp(&i.format, shape, sizeof shape)) {k = &i; break;}
+    if (k) {
+        memcpy(&k->format, shape, sizeof shape);
+        if (status) ++k->failures;
+        else {++k->count; k->us += us; k->gpuUs += r.us[Gpu_]; if (us > k->maxUs) k->maxUs = us;}
+    } else ++unlisted_;
+    const bool log = status ? done <= 64 : done <= 32, show = !shownAt_ || microseconds(shownAt_, now) >= 500000;
+    if (show) shownAt_ = now;
+    IOLockUnlock(stats_);
+    if (show) this->show();
+    if (log) IOLog("[m2m] %c%c%c%c %u.%ux%u.%u @%u,%u -> %c%c%c%c %ux%u @%u,%u flags 0x%llx: 0x%x, %u us (queue %u connect %u import %u writers %u submit %u wait %u gpu %u free %u)\n",
+                   letter(from, 0), letter(from, 1), letter(from, 2), letter(from, 3), uint32_t(t.sw >> 16), uint32_t(t.sw & 0xffff), uint32_t(t.sh >> 16), uint32_t(t.sh & 0xffff),
+                   uint32_t(t.sx >> 16), uint32_t(t.sy >> 16), letter(to, 0), letter(to, 1), letter(to, 2), letter(to, 3), t.dw, t.dh, t.dx, t.dy, t.flags, uint32_t(status), us,
+                   r.us[Queue], r.us[Connect], r.us[Import], r.us[Writers], r.us[Submit], r.us[Wait], r.us[Gpu_], r.us[Free]);
+}
+/* The counters as properties:
+ *   M2mStages       by stage, in microseconds: average and longest of the last 256 transforms, longest since boot
+ *   M2mKinds        by format, sizes and flags (1 vertical flip, 2 horizontal flip, 4 rotation, 64 the client's filter, 256 fill): count,
+ *                   failures, average and longest time, average GPU time */
+void FuxiM2mScaler::show()
+{
+    char line[160];
+    OSDictionary *stages = OSDictionary::withCapacity(Stages);
+    OSArray *kinds = OSArray::withCapacity(kKinds);
+    if (!stages || !kinds) {OSSafeReleaseNULL(stages); OSSafeReleaseNULL(kinds); return;}
+    IOLockLock(stats_);
+    const Window &w = last_.count ? last_ : now_;
+    for (unsigned i = 0; i < Stages; ++i) {
+        const bool open = i == OpenClient;
+        const uint32_t n = open ? opened_ : w.count;
+        snprintf(line, sizeof line, "avg %u max %u peak %u", n ? uint32_t((open ? openSum_ : w.sum[i]) / n) : 0, open ? peak_[i] : w.max[i], peak_[i]);
+        if (OSString *v = OSString::withCString(line)) {(void)stages->setObject(kStageNames[i], v); v->release();}
+    }
+    for (const Kind &k : kinds_) {
+        if (!(k.count | k.failures)) break;
+        const uint32_t n = k.count ? k.count : 1, f = k.format;
+        snprintf(line, sizeof line, "%c%c%c%c %ux%u->%ux%u f%u n %u fail %u avg %u max %u gpu %u", letter(f, 0), letter(f, 1), letter(f, 2), letter(f, 3), k.sw, k.sh, k.dw, k.dh, k.flags,
+                 k.count, k.failures, uint32_t(k.us / n), k.maxUs, uint32_t(k.gpuUs / n));
+        if (OSString *v = OSString::withCString(line)) {(void)kinds->setObject(v); v->release();}
+    }
+    const uint32_t numbers[] = {transforms_, failures_, lastStatus_, peak_[Total], opened_, w.count ? uint32_t(w.mhz / w.count) : 0, unlisted_};
+    IOLockUnlock(stats_);
+    static constexpr const char *names[] = {"M2mTransforms", "M2mFailures", "M2mLastStatus", "M2mMaxMicroseconds", "M2mClientOpens", "M2mGpuMHz", "M2mKindsUnlisted"};
+    for (unsigned i = 0; i < sizeof numbers / sizeof numbers[0]; ++i) setProperty(names[i], numbers[i], 32);
+    setProperty("M2mStages", stages);
+    setProperty("M2mKinds", kinds);
+    stages->release();
+    kinds->release();
 }
 
 /* ---- a client ---- */
@@ -594,6 +706,7 @@ IOReturn FuxiM2mClient::setFilter(const FilterArgs &a)
 }
 IOReturn FuxiM2mClient::transform(const Transform &t)
 {
+    const uint64_t began = mach_absolute_time();
     const bool fill = t.flags & kWriteOnly;
     if (t.flags & ~(kTransformBits | kCustomFilter | kWriteOnly | kHints)) return kIOReturnUnsupported;
     if (t.srcEvent || t.dstEvent) return kIOReturnUnsupported;
@@ -603,10 +716,10 @@ IOReturn FuxiM2mClient::transform(const Transform &t)
     if (!root) return kIOReturnNotReady;
     OSObject *dst = native_legacy_surface_lookup(root, t.dst, task_), *src = fill || !dst ? nullptr : native_legacy_surface_lookup(root, t.src, task_);
     IOReturn s = dst && (fill || src) ? kIOReturnSuccess : kIOReturnBadArgument;
-    const uint32_t cc = dst ? native_legacy_surface_format(dst) : 0;
+    const uint32_t cc = dst ? native_legacy_surface_format(dst) : 0, sc = src ? native_legacy_surface_format(src) : cc;
     const M2mFormat *format = m2mFormat(cc);
-    if (!s && (!format || (src && native_legacy_surface_format(src) != cc))) s = kIOReturnUnsupported;
-    Request r{&t, format, src, dst, nullptr, kIOReturnSuccess, 0, false};
+    if (!s && (!format || sc != cc)) s = kIOReturnUnsupported;
+    Request r{&t, format, src, dst, nullptr, kIOReturnSuccess, {}, false};
     uint32_t *filter = nullptr;
     if (!s && !fill && (t.flags & kCustomFilter)) {
         filter = IONewData(uint32_t, M2mFilterWords);
@@ -619,8 +732,10 @@ IOReturn FuxiM2mClient::transform(const Transform &t)
         else if (!found) s = kIOReturnNotFound;   /* the filter was never set for this ratio */
         r.filter = filter;
     }
+    r.us[Lookup] = microseconds(began, mach_absolute_time());
     if (!s) s = service_->submit(r);
-    service_->count(s, r.us, t, cc);
+    r.us[Total] = microseconds(began, mach_absolute_time());
+    service_->count(r, s, sc, cc);
     if (filter) IODeleteData(filter, uint32_t, M2mFilterWords);
     OSSafeReleaseNULL(src);
     OSSafeReleaseNULL(dst);

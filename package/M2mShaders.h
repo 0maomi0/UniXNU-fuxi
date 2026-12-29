@@ -790,6 +790,10 @@ M2M_RO static const uint32_t m2m_dispatch[53] = {
     0xaaaa0001, 0x00000000, 0xaaaa0002, 0x00000000, 0x00000001, 0x00000000, 0x40a9df01, 0x0000701c, 0x70b30004, 0x00000000,
     0xaaaa0003, 0xaaaa0004, 0x00000001,
 };
+/* The 19.2 MHz counter to memory once everything before it is done; the last two words are the address. */
+M2M_RO static const uint32_t m2m_stamp[5] = {
+    0x70268000, 0x703e8003, 0x40080980, 0xaaaa0005, 0xaaaa0006,
+};
 struct M2mShader {
     const uint32_t *code; uint32_t codeBytes;
     const uint32_t *bind; uint32_t bindWords, bindBase;   /* bindBase: index of the shader address (lo); the high word is two later */
