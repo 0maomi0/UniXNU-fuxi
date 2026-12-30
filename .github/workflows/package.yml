@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       use_github_hosted:
-        description: "Run on GitHub-hosted macos-26 (Intel x64) instead of the self-hosted unixnu-32g runner"
+        description: "Run on GitHub-hosted macos-15-intel (Intel x64) instead of the self-hosted unixnu-32g runner"
         type: boolean
         default: true
       ram:
@@ -59,7 +59,7 @@ permissions:
 
 jobs:
   package:
-    runs-on: ${{ inputs.use_github_hosted && fromJSON('"macos-26-intel"') || fromJSON('["self-hosted", "macOS", "X64", "unixnu-32g"]') }}
+    runs-on: ${{ inputs.use_github_hosted && fromJSON('"macos-15-intel"') || fromJSON('["self-hosted", "macOS", "X64", "unixnu-32g"]') }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
