@@ -1,0 +1,95 @@
+name: export-artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: "Artifact id to export to a public release as split parts (<2 GiB each)"
+        required: true
+        default: "18382375377"
+      tag:
+        description: "Release tag to create/upload to"
+        required: true
+        default: "fuxi-userdata-20270101"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: disk space
+        run: df -h /
+
+      - name: create release if missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "${{ inputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "${{ inputs.tag }}" --repo "${{ github.repository }}" \
+              --title "${{ inputs.tag }}" --notes "UniXNU-fuxi artifact export as split parts (<2 GiB each); concatenate parts in order, then verify sha256."
+
+      - name: stream artifact to release parts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, hashlib, subprocess, urllib.request, urllib.error
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          art = os.environ["ARTIFACT_ID"]
+          tag = os.environ["TAG"]
+          base = f"https://api.github.com/repos/{repo}/actions/artifacts/{art}"
+          hdr = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "artifact-export"}
+          meta = urllib.request.urlopen(urllib.request.Request(base, headers=hdr)).read()
+          import json
+          total = json.loads(meta)["size_in_bytes"]
+          print("artifact size", total, flush=True)
+          class NoRedir(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedir)
+          def location():
+              req = urllib.request.Request(base + "/zip", headers=hdr)
+              try:
+                  r = opener.open(req)
+                  return r.geturl()
+              except urllib.error.HTTPError as e:
+                  if e.code in (301, 302, 303, 307, 308):
+                      return e.headers.get("Location")
+                  raise
+          MAX = 1500 * 1024 * 1024
+          sha = hashlib.sha256()
+          got = 0
+          part = 0
+          while got < total:
+              end = min(got + MAX, total) - 1
+              loc = location()
+              req = urllib.request.Request(loc, headers={"Range": f"bytes={got}-{end}", "User-Agent": "artifact-export"})
+              r = urllib.request.urlopen(req)
+              if r.status != 206:
+                  sys.exit(f"range request unsupported: status {r.status}")
+              name = f"part{part:02d}.bin"
+              n = 0
+              with open(name, "wb") as f:
+                  while True:
+                      buf = r.read(8 * 1024 * 1024)
+                      if not buf:
+                          break
+                      f.write(buf); sha.update(buf); n += len(buf)
+              expected = end - got + 1
+              if n != expected:
+                  sys.exit(f"short read for part {part}: {n} != {expected}")
+              subprocess.run(["gh", "release", "upload", tag, name, "--repo", repo, "--clobber"], check=True)
+              print(f"uploaded {name} ({n} bytes), total so far {got + n}", flush=True)
+              os.remove(name)
+              got += n
+              part += 1
+          print("sha256", sha.hexdigest(), flush=True)
+          print("parts", part, flush=True)
+          PY
